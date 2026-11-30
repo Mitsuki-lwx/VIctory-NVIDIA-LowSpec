@@ -1,3 +1,30 @@
+# VIctory-NVIDIA-LowSpec (8 GB VRAM + 16 GB RAM Edition)
+
+> **Low-spec edition** of [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA),
+> licensed under **GNU GPL v3.0 or later** ([LICENSE](LICENSE)). Modified on 2026-11-30 specifically
+> for **8 GB VRAM NVIDIA RTX GPUs (e.g. RTX 4060 Laptop)** paired with **16 GB system RAM**.
+>
+> ### What this edition changes (vs. upstream `trustno1-coder/VIctory-NVIDIA`)
+> 1. **Shared GPU Memory (L0) Guard & BAR Protection** (`crates/victory-gpu/src/residency.rs`): monitors
+>    DXGI non-local (shared GPU) memory usage (`78%` pressure / `88%` critical) to throttle upload
+>    growth before hitting Windows' half-RAM shared limit (`0x8007000E`), and stops routing 4 GiB
+>    BAR windows/sends into VRAM on `<= 8 GB` cards.
+> 2. **Aligned Eviction Accounting** (`crates/victory-gpu/src/resource.rs`): stops subtracting
+>    fragmented texture-pool holes during `slot_evict` / `let_go_idle` when VRAM is near/over
+>    budget or shared memory is pressured (addresses `#3680`).
+> 3. **Tighter Low-Spec Pool Defaults** (`crates/victory-gpu/src/pool.rs`): enables
+>    `VICTORY_SPARE_SCALE=1` by default on `<= 10 GiB` VRAM / `< 24 GiB` RAM, defaults
+>    `VICTORY_RIPE_BLOCKS=2`, and caps idle host upload/staging spare blocks at `1`.
+> 4. **Adaptive `procmem` Walk Backoff** (`crates/victory-gpu/src/procmem.rs`): backs off
+>    `VirtualQuery` address-space scans from 5 s to 30–60 s on fragmented 16 GB hosts where scans
+>    took ~800 ms across 100k+ regions.
+> 5. **Auto Low-Spec Preset & One-Click Launcher** (`apps/victory/src/play.rs`, `Play-LowSpec-8GB.cmd`):
+>    automatically defaults `<= 8.5 GiB` VRAM or `< 20 GiB` RAM hosts to `Series S` + DLSS
+>    Performance + frame generation off + `VICTORY_TEXTURE_ROOM_PERCENT=65`, `VICTORY_POOL_SMALL=1`,
+>    `VICTORY_SAMPLED_EVICT=1`, while keeping F1 menu and `--set` overrides fully working.
+
+---
+
 # VIctory on NVIDIA
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
@@ -588,6 +615,8 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
 
 A tree of other people's work with a little on top; the history is kept.
 
+- **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)** by
+  trustno1-coder: upstream base for this low-spec fork (modified 2026-11-30 under GPL-3.0-or-later).
 - **[foxhound](https://github.com/readmet3xt-lab/foxhound)** by
   readmet3xt-lab: the base of this fork since 2026-11-26, and through it:
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
@@ -612,5 +641,5 @@ A tree of other people's work with a little on top; the history is kept.
 
 ## License
 
-GPL-3.0-or-later, as VIctory and foxhound. See [LICENSE](LICENSE); the one file
+GPL-3.0-or-later, as VIctory, foxhound, and VIctory-NVIDIA. See [LICENSE](LICENSE); the one file
 that is not covered is named in [docs/asset-policy.md](docs/asset-policy.md).

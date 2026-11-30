@@ -197,12 +197,43 @@ fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PROCESS_MEMORY").is_none_or(|v| v != "0"))
 }
 
+/// Manual interval override in ms (`VICTORY_PROCESS_MEMORY_SECS`).
+fn fixed_interval_ms() -> Option<u64> {
+    static FIXED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *FIXED.get_or_init(|| {
+        std::env::var("VICTORY_PROCESS_MEMORY_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&s| s > 0)
+            .map(|s| s.saturating_mul(1000))
+    })
+}
+
+/// Adaptive walk interval so fragmented 16 GB hosts (100k+ regions, ~800 ms
+/// VirtualQuery walks) do not stall every 5 s.
+/// Modified in VIctory-NVIDIA-LowSpec (2026-11-30, GPL-3.0-or-later).
+fn next_walk_delay_ms(walked_ms: u64, regions: u64, small_ram: bool, fixed: Option<u64>) -> u64 {
+    if let Some(ms) = fixed {
+        return ms;
+    }
+    if walked_ms >= 400 {
+        60_000
+    } else if walked_ms >= 100 || regions >= 40_000 || small_ram {
+        30_000
+    } else {
+        5_000
+    }
+}
+
+static NEXT_WALK_MS: AtomicU64 = AtomicU64::new(0);
+
 /// Starts the line on a thread of its own; called with the frame-rate
 /// line's five-second part. A walk still running when the next is due is
 /// not doubled.
 pub(crate) fn line() {
     static WALKING: AtomicBool = AtomicBool::new(false);
-    if !on() || WALKING.swap(true, Relaxed) {
+    let now = crate::host::coarse_ms();
+    if !on() || now < NEXT_WALK_MS.load(Relaxed) || WALKING.swap(true, Relaxed) {
         return;
     }
     let started = std::thread::Builder::new().name("victory-process-memory".into()).spawn(|| {
@@ -220,6 +251,13 @@ fn log() {
     let (working, private) = process_memory();
     let census = tally(committed_regions(), |at| at < HOST);
     let walked = started.elapsed();
+    let delay = next_walk_delay_ms(
+        walked.as_millis() as u64,
+        census.regions,
+        crate::residency::small_host_ram(),
+        fixed_interval_ms(),
+    );
+    NEXT_WALK_MS.store(crate::host::coarse_ms().saturating_add(delay), Relaxed);
     let mb = |b: u64| b >> 20;
     let (free, _) = system_memory();
     let [shaders, shader_bytes, translated, translated_bytes, library, saved, trimmed] = crate::pipeline::kept();
@@ -342,5 +380,15 @@ mod tests {
         assert!(c.image > 0);
         assert!(c.regions > 10);
         drop(big);
+    }
+
+    #[test]
+    fn fragmented_or_small_ram_hosts_back_off_process_memory_walks() {
+        assert_eq!(next_walk_delay_ms(20, 10_000, false, None), 5_000);
+        assert_eq!(next_walk_delay_ms(20, 10_000, true, None), 30_000);
+        assert_eq!(next_walk_delay_ms(120, 10_000, false, None), 30_000);
+        assert_eq!(next_walk_delay_ms(20, 50_000, false, None), 30_000);
+        assert_eq!(next_walk_delay_ms(790, 109_000, true, None), 60_000);
+        assert_eq!(next_walk_delay_ms(790, 109_000, true, Some(15_000)), 15_000);
     }
 }

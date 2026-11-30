@@ -1,4 +1,8 @@
 //! Host-memory admission for speculative texture work and reusable upload storage.
+//!
+//! Modified in VIctory-NVIDIA-LowSpec (2026-11-30, GPL-3.0-or-later): tracks DXGI
+//! non-local (shared GPU) memory pressure and critical ceilings for 16 GB RAM hosts,
+//! and avoids routing BAR buffers into VRAM on 8 GB cards.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -6,6 +10,8 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
+static SHARED_PRESSURED: AtomicBool = AtomicBool::new(false);
+static SHARED_CRITICAL: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 
 pub(crate) fn memory_status() -> Option<MEMORYSTATUSEX> {
@@ -213,18 +219,27 @@ fn sample_commit(now: u64) -> u64 {
 }
 
 /// Whether the shared GPU memory budget is under 10 GiB (7.2 GB on a
-/// 16 GB PC) and card memory can be mapped by the CPU. Then windows and sends
-/// default to card memory (`VICTORY_WINDOWS_BAR_MB=4096`, `VICTORY_SEND_BAR=1`).
+/// 16 GB PC), the card itself has enough VRAM (>= 10 GiB) to absorb BAR
+/// windows/sends without starving textures, and card memory can be mapped by
+/// the CPU. On 8 GB VRAM cards, routing up to 4 GiB of windows/sends into VRAM
+/// pushes textures back into shared GPU memory and triggers L0 exhaustion.
 pub(crate) fn shared_is_small() -> bool {
     static SMALL: OnceLock<bool> = OnceLock::new();
     *SMALL.get_or_init(|| {
         let Some(host) = crate::host::host() else { return false };
-        let small = host.video_memory().is_some_and(|[_, _, budget, _]| small_budget(budget)) && host.mapped_card_memory();
+        let small = host
+            .video_memory()
+            .is_some_and(|[own_budget, _, shared_budget, _]| should_route_to_bar(own_budget, shared_budget))
+            && host.mapped_card_memory();
         if small {
             tracing::info!("small shared GPU memory budget: windows and sends go to card memory (VICTORY_WINDOWS_BAR_MB=0, VICTORY_SEND_BAR=0 to opt out)");
         }
         small
     })
+}
+
+fn should_route_to_bar(own_budget: u64, shared_budget: u64) -> bool {
+    own_budget >= 10 * GIB && small_budget(shared_budget)
 }
 
 fn small_budget(budget: u64) -> bool {
@@ -252,6 +267,9 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
+    if !bake && SHARED_CRITICAL.load(Ordering::Relaxed) {
+        return false;
+    }
     has_upload_reserve(sample_commit(now), bake)
 }
 
@@ -261,6 +279,9 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
 pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     let now = crate::host::coarse_ms();
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
+        return false;
+    }
+    if SHARED_CRITICAL.load(Ordering::Relaxed) {
         return false;
     }
     has_growth_reserve(sample_commit(now), bake)
@@ -304,12 +325,64 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     }
 }
 
+fn next_shared_pressure(was: bool, budget: u64, used: u64) -> bool {
+    if budget == 0 {
+        return false;
+    }
+    let free = budget.saturating_sub(used);
+    if was {
+        u128::from(used) * 100 >= u128::from(budget) * 68 || free <= 2048 * MIB
+    } else {
+        u128::from(used) * 100 >= u128::from(budget) * 78 || free <= 1536 * MIB
+    }
+}
+
+fn is_shared_critical(budget: u64, used: u64) -> bool {
+    budget != 0 && (u128::from(used) * 100 >= u128::from(budget) * 88 || budget.saturating_sub(used) <= 768 * MIB)
+}
+
+/// Updates shared GPU memory (DXGI non-local segment) pressure and critical flags.
+pub(crate) fn observe_video_memory(video: Option<[u64; 4]>) {
+    let Some([_, _, shared_budget, shared_used]) = video else { return };
+    let was = SHARED_PRESSURED.load(Ordering::Relaxed);
+    let now_pressured = next_shared_pressure(was, shared_budget, shared_used);
+    if now_pressured != was {
+        SHARED_PRESSURED.store(now_pressured, Ordering::Relaxed);
+        if now_pressured {
+            tracing::warn!(
+                shared_used_mib = shared_used >> 20,
+                shared_budget_mib = shared_budget >> 20,
+                "shared GPU memory pressure: tightening pools and VRAM eviction"
+            );
+        } else {
+            tracing::info!(
+                shared_used_mib = shared_used >> 20,
+                shared_budget_mib = shared_budget >> 20,
+                "shared GPU memory pressure cleared"
+            );
+        }
+    }
+    let was_crit = SHARED_CRITICAL.load(Ordering::Relaxed);
+    let now_crit = is_shared_critical(shared_budget, shared_used);
+    if now_crit != was_crit {
+        SHARED_CRITICAL.store(now_crit, Ordering::Relaxed);
+        if now_crit {
+            tracing::warn!(
+                shared_used_mib = shared_used >> 20,
+                shared_budget_mib = shared_budget >> 20,
+                "shared GPU memory critical: pausing new upload growth to avoid 0x8007000E"
+            );
+        }
+    }
+}
+
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
+    observe_video_memory(crate::host::host().and_then(|h| h.video_memory()));
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, available_commit(&status));
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
-    let was = pressured();
+    let was = PRESSURED.load(Ordering::Relaxed);
     let pressure = next_pressure(was, physical, commit);
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
@@ -342,7 +415,11 @@ pub(crate) fn physical_free() -> u64 {
 }
 
 pub(crate) fn pressured() -> bool {
-    PRESSURED.load(Ordering::Relaxed)
+    PRESSURED.load(Ordering::Relaxed) || SHARED_PRESSURED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn shared_pressured() -> bool {
+    SHARED_PRESSURED.load(Ordering::Relaxed)
 }
 
 /// How long host copies of placed textures whose title memory is no longer
@@ -386,11 +463,13 @@ fn host_texture_idle_for(head: u64, total: u64) -> Option<u64> {
     }
 }
 
-/// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
-/// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
+/// True when OS commit headroom or DXGI shared GPU memory is critically low
+/// or an allocation just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
 pub(crate) fn critical_commit() -> bool {
     let now = crate::host::coarse_ms();
-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
+    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
+        || sample_commit(now) < 1536 * MIB
+        || SHARED_CRITICAL.load(Ordering::Relaxed)
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The
@@ -485,5 +564,24 @@ mod tests {
         // bigger machines.
         assert_eq!(scaled_default_with(true, None, 128, 1024), 128);
         assert_eq!(scaled_default_with(false, None, 128, 1024), 1024);
+    }
+
+    #[test]
+    fn shared_gpu_pressure_and_bar_routing_protect_8gb_16gb_hosts() {
+        let shared_budget = 7_500 * MIB;
+        assert!(!next_shared_pressure(false, 0, 7_000 * MIB));
+        assert!(!next_shared_pressure(false, shared_budget, 5_000 * MIB));
+        assert!(next_shared_pressure(false, shared_budget, 5_900 * MIB));
+        assert!(next_shared_pressure(false, shared_budget, 6_000 * MIB));
+        assert!(next_shared_pressure(true, shared_budget, 5_200 * MIB));
+        assert!(!next_shared_pressure(true, shared_budget, 4_800 * MIB));
+
+        assert!(!is_shared_critical(shared_budget, 6_200 * MIB));
+        assert!(is_shared_critical(shared_budget, 6_800 * MIB));
+
+        // 8 GB VRAM + 16 GB RAM: must NOT push 4 GB BAR windows/sends into VRAM.
+        assert!(!should_route_to_bar(7_188 * MIB, 7_800 * MIB));
+        // >= 10 GB VRAM + 16 GB RAM: can still absorb BAR routing.
+        assert!(should_route_to_bar(12 * GIB, 7_800 * MIB));
     }
 }

@@ -2146,6 +2146,22 @@ fn room_allowed(credited: bool, budget: u64, used: u64, guard_on: bool) -> bool 
     credited && !(guard_on && real_budget_blocks(credited, budget, used))
 }
 
+/// VRAM usage seen by eviction (`let_go_idle` and `slot_evict`).
+///
+/// Modified in VIctory-NVIDIA-LowSpec (2026-11-30, GPL-3.0-or-later): when
+/// `VICTORY_ROOM_REAL` is active and VRAM is already within [`REAL_MARGIN`]
+/// of `budget`, over `budget`, or spilling into pressured shared GPU memory,
+/// stop subtracting fragmented holes inside 64 MiB texture blocks (`pool_free`)
+/// so eviction does not stall while the card overflows into L0 (#3680).
+#[cfg(any(windows, test))]
+fn effective_evict_used(budget: u64, used: u64, pool_free: u64, room_real: bool, shared_pressured: bool) -> u64 {
+    if room_real && (used >= budget.saturating_sub(REAL_MARGIN) || shared_pressured) {
+        used
+    } else {
+        used.saturating_sub(pool_free)
+    }
+}
+
 /// `VICTORY_TEXTURE_FIRST_UPLOAD_MB` (default 128, 0..=512), the bounded
 /// allowance over the normal 72% line for slots that draw black until they
 /// have a host texture. 0 keeps the old strict line.
@@ -2970,7 +2986,9 @@ pub(crate) fn let_go_idle() {
         // A flush takes every copy idle that long, whatever the line says.
         _ if flush != 0 => (flush_idle_ms(flush).0, u64::MAX),
         Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
+            let room_real = crate::toggled!("VICTORY_ROOM_REAL");
+            let shared_pressured = crate::residency::shared_pressured();
+            let used = effective_evict_used(budget, used, crate::pool::texture_room(), room_real, shared_pressured)
                 + crate::shadow::card_room_kept()
                 + targets_room_kept(memory);
             let line = room_line(budget).saturating_sub(face_headroom_bytes());
@@ -3506,8 +3524,10 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             let line_pct = (room_eff * 100 / budget.max(1)).clamp(50, 97);
             let high = high.min(line_pct);
             let low = low.min(high.saturating_sub(6).max(40));
-            let used = used.saturating_sub(crate::pool::texture_room());
-            let cap = if over_budget { cap.max(768 << 20) } else { cap };
+            let room_real = crate::toggled!("VICTORY_ROOM_REAL");
+            let shared_pressured = crate::residency::shared_pressured();
+            let used = effective_evict_used(budget, used, crate::pool::texture_room(), room_real, shared_pressured);
+            let cap = if over_budget || shared_pressured { cap.max(768 << 20) } else { cap };
             let (on, need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);
             EVICTING.store(on, Relaxed);
             SLOT_STATE[0].store(u64::from(on), Relaxed);
@@ -3527,7 +3547,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let all = textures();
     let mut copies = Vec::new();
     let mut raws = std::collections::HashMap::new();
-    let protect_ms = if over_budget { 10_000 } else { PROTECT_MS };
+    let protect_ms = if over_budget || crate::residency::shared_pressured() { 10_000 } else { PROTECT_MS };
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
         let r = unsafe { &*(at as *const Resource) };
@@ -7253,6 +7273,18 @@ float4 lit() : SV_Target { return 1.0; }
         // Extreme u64::MAX and 0 boundaries must not overflow or underflow.
         assert!(super::real_budget_blocks(true, u64::MAX, u64::MAX - 1));
         assert!(super::real_budget_blocks(true, 0, 0));
+    }
+
+    #[test]
+    fn eviction_ignores_fragmented_pool_free_near_budget_or_shared_pressure() {
+        const MIB: u64 = 1 << 20;
+        let budget = 7_135 * MIB;
+        let used = 7_207 * MIB;
+        let pool_free = 1_193 * MIB;
+        assert_eq!(super::effective_evict_used(budget, used, pool_free, true, false), used);
+        assert_eq!(super::effective_evict_used(budget, 6_000 * MIB, pool_free, true, true), 6_000 * MIB);
+        assert_eq!(super::effective_evict_used(budget, 5_500 * MIB, 500 * MIB, true, false), 5_000 * MIB);
+        assert_eq!(super::effective_evict_used(budget, used, pool_free, false, false), used - pool_free);
     }
 
     /// A texture asked for without memory of its own (levels on demand,
