@@ -1188,11 +1188,14 @@ fn apply_low_spec_defaults(o: &mut Play, menu: &[(String, String)], low_spec: bo
         }
     }
     for (k, v) in [
-        ("VICTORY_TEXTURE_ROOM_PERCENT", "65"),
+        ("VICTORY_TEXTURE_ROOM_PERCENT", "74"),
         ("VICTORY_POOL_SMALL", "1"),
         ("VICTORY_SAMPLED_EVICT", "1"),
         ("VICTORY_SPARE_SCALE", "1"),
         ("VICTORY_RIPE_BLOCKS", "2"),
+        ("VICTORY_CARD_CPU_HEAP", "1"),
+        ("VICTORY_LIST_LAZY", "1"),
+        ("VICTORY_ALLOCATOR_TRIM_S", "10"),
     ] {
         let in_more = o.more.iter().any(|m| m.split_once('=').is_some_and(|(n, _)| n.trim() == k));
         if !has_menu(k) && !in_more {
@@ -1976,9 +1979,12 @@ VICTORY_MENU_S_RES=360
         apply_low_spec_defaults(&mut o, &[], true);
         assert!(o.series_s);
         assert_eq!(o.dlss, "performance");
-        assert!(o.more.iter().any(|m| m == "VICTORY_TEXTURE_ROOM_PERCENT=65"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_TEXTURE_ROOM_PERCENT=74"));
         assert!(o.more.iter().any(|m| m == "VICTORY_POOL_SMALL=1"));
         assert!(o.more.iter().any(|m| m == "VICTORY_SAMPLED_EVICT=1"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_CARD_CPU_HEAP=1"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_LIST_LAZY=1"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_ALLOCATOR_TRIM_S=10"));
 
         let mut o2 = options();
         let menu = parse_menu("VICTORY_MENU_CONSOLE=series-x\r\nVICTORY_TEXTURE_ROOM_PERCENT=70\r\n");
@@ -1986,5 +1992,6 @@ VICTORY_MENU_S_RES=360
         assert!(!o2.series_s);
         assert!(!o2.more.iter().any(|m| m.starts_with("VICTORY_TEXTURE_ROOM_PERCENT=")));
         assert!(o2.more.iter().any(|m| m == "VICTORY_POOL_SMALL=1"));
+        assert!(o2.more.iter().any(|m| m == "VICTORY_CARD_CPU_HEAP=1"));
     }
 }

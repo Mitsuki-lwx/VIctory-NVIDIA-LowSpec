@@ -20,8 +20,24 @@
 >    took ~800 ms across 100k+ regions.
 > 5. **Auto Low-Spec Preset & One-Click Launcher** (`apps/victory/src/play.rs`, `Play-LowSpec-8GB.cmd`):
 >    automatically defaults `<= 8.5 GiB` VRAM or `< 20 GiB` RAM hosts to `Series S` + DLSS
->    Performance + frame generation off + `VICTORY_TEXTURE_ROOM_PERCENT=65`, `VICTORY_POOL_SMALL=1`,
->    `VICTORY_SAMPLED_EVICT=1`, while keeping F1 menu and `--set` overrides fully working.
+>    Performance + frame generation off + `VICTORY_TEXTURE_ROOM_PERCENT=74`, `VICTORY_POOL_SMALL=1`,
+>    `VICTORY_SAMPLED_EVICT=1`, `VICTORY_CARD_CPU_HEAP=1`, `VICTORY_LIST_LAZY=1`,
+>    `VICTORY_ALLOCATOR_TRIM_S=10`, while keeping F1 menu and `--set` overrides fully working.
+>
+> ### `v0.2.0-lowspec` (2026-11-30) — Eliminate DXGI L0 `0x8007000E` & Texture Thrash
+> - **Private Pageable CPU Mirrors (`VICTORY_CARD_CPU_HEAP=1` default on `< 24 GiB` RAM)**:
+>   `crates/victory-gpu/src/shadow.rs` keeps two-sided card buffer CPU mirrors in pageable process
+>   memory (`VirtualAlloc`) when `VICTORY_SEND_OWN=1`, removing ~1–1.5 GB from DXGI shared GPU memory (L0).
+> - **Lazy Command Lists & Tighter Allocator Trim** (`crates/victory-gpu/src/list.rs`, `host.rs`):
+>   defaults `VICTORY_LIST_LAZY=1`, caps idle list pool at `96` / `64 MiB`, and trims command
+>   allocators every `10 s` on `< 24 GiB` hosts, with emergency full-pool drain under critical shared pressure.
+> - **Full L0 `0x8007000E` Retry & Send-Spare Cap** (`crates/victory-gpu/src/host.rs`, `host/send.rs`):
+>   halves small-host send spares to `64 MiB`, adds `free_all_spares()` recovery to `shared_buffer_own()`,
+>   and also drains send/UAV/readback/idle-list caches on retry.
+> - **Balanced VRAM/L0 Window Cap & Anti-Thrash Eviction** (`crates/victory-gpu/src/shadow.rs`, `resource.rs`):
+>   caps BAR windows at `1280 MiB` on `< 10 GiB` VRAM + `< 24 GiB` RAM hosts, shortens idle shadow
+>   lifetime under shared pressure (`1–2 s`), raises low-spec `VICTORY_TEXTURE_ROOM_PERCENT` to `74`,
+>   and restricts aggressive `effective_evict_used` / `protect_ms` to `shared_critical()`.
 
 ---
 

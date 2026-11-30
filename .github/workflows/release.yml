@@ -23,6 +23,9 @@ jobs:
           cargo test --locked -p victory-gpu --lib residency::tests::
           cargo test --locked -p victory-gpu --lib resource::tests::eviction_ignores
           cargo test --locked -p victory-gpu --lib procmem::tests::
+          cargo test --locked -p victory-gpu --lib shadow::lowspec_shadow_tests::
+          cargo test --locked -p victory-gpu --lib list::tests::lowspec_list_pool
+          cargo test --locked -p victory-gpu --lib host::batch::allocator_trim_period
       - name: Build MSVC release binary
         run: cargo build --release --locked -p victory
       - name: Upload workflow artifact
@@ -37,9 +40,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          $tag = "v0.1.0-lowspec"
+          $tag = "v0.2.0-lowspec"
           if (gh release view $tag 2>$null) {
             gh release upload $tag target/release/victory.exe Play-LowSpec-8GB.cmd --clobber
           } else {
-            gh release create $tag target/release/victory.exe Play-LowSpec-8GB.cmd --title "VIctory-NVIDIA-LowSpec (8 GB VRAM + 16 GB RAM)" --notes "Tuned for 8 GB VRAM NVIDIA RTX GPUs and 16 GB RAM hosts. Licensed under GPL-3.0-or-later; full source code in this repository."
+            gh release create $tag target/release/victory.exe Play-LowSpec-8GB.cmd --title "VIctory-NVIDIA-LowSpec v0.2.0 (8 GB VRAM + 16 GB RAM)" --notes "Eliminates DXGI shared GPU memory (L0) 0x8007000E crashes and texture-eviction thrashing on 8 GB VRAM RTX GPUs + 16 GB RAM hosts. Licensed under GPL-3.0-or-later; full source code in this repository."
           }

@@ -422,6 +422,12 @@ pub(crate) fn shared_pressured() -> bool {
     SHARED_PRESSURED.load(Ordering::Relaxed)
 }
 
+/// True when DXGI non-local (shared GPU) memory is in its critical zone (`>= 88%`
+/// used or `<= 768 MiB` free), where D3D12 allocations risk `0x8007000E`.
+pub(crate) fn shared_critical() -> bool {
+    SHARED_CRITICAL.load(Ordering::Relaxed)
+}
+
 /// How long host copies of placed textures whose title memory is no longer
 /// mapped may stay cached, when the PC's own memory is tight: 5 s below a
 /// quarter of RAM (at most 16 GiB left), 1 s below 8 GiB. `None`: enough

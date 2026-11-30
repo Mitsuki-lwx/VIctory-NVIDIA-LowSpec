@@ -2150,12 +2150,13 @@ fn room_allowed(credited: bool, budget: u64, used: u64, guard_on: bool) -> bool 
 ///
 /// Modified in VIctory-NVIDIA-LowSpec (2026-11-30, GPL-3.0-or-later): when
 /// `VICTORY_ROOM_REAL` is active and VRAM is already within [`REAL_MARGIN`]
-/// of `budget`, over `budget`, or spilling into pressured shared GPU memory,
-/// stop subtracting fragmented holes inside 64 MiB texture blocks (`pool_free`)
-/// so eviction does not stall while the card overflows into L0 (#3680).
+/// of `budget`, over `budget`, or DXGI shared GPU memory is critically low
+/// (`shared_critical`), stop subtracting fragmented holes inside 64 MiB texture
+/// blocks (`pool_free`) so eviction does not stall while spilling into L0 (#3680),
+/// without thrashing live textures during normal shared pressure.
 #[cfg(any(windows, test))]
-fn effective_evict_used(budget: u64, used: u64, pool_free: u64, room_real: bool, shared_pressured: bool) -> u64 {
-    if room_real && (used >= budget.saturating_sub(REAL_MARGIN) || shared_pressured) {
+fn effective_evict_used(budget: u64, used: u64, pool_free: u64, room_real: bool, shared_critical: bool) -> u64 {
+    if room_real && (used >= budget.saturating_sub(REAL_MARGIN) || shared_critical) {
         used
     } else {
         used.saturating_sub(pool_free)
@@ -2987,8 +2988,8 @@ pub(crate) fn let_go_idle() {
         _ if flush != 0 => (flush_idle_ms(flush).0, u64::MAX),
         Some([budget, used, ..]) if keep => {
             let room_real = crate::toggled!("VICTORY_ROOM_REAL");
-            let shared_pressured = crate::residency::shared_pressured();
-            let used = effective_evict_used(budget, used, crate::pool::texture_room(), room_real, shared_pressured)
+            let shared_critical = crate::residency::shared_critical();
+            let used = effective_evict_used(budget, used, crate::pool::texture_room(), room_real, shared_critical)
                 + crate::shadow::card_room_kept()
                 + targets_room_kept(memory);
             let line = room_line(budget).saturating_sub(face_headroom_bytes());
@@ -3525,9 +3526,9 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             let high = high.min(line_pct);
             let low = low.min(high.saturating_sub(6).max(40));
             let room_real = crate::toggled!("VICTORY_ROOM_REAL");
-            let shared_pressured = crate::residency::shared_pressured();
-            let used = effective_evict_used(budget, used, crate::pool::texture_room(), room_real, shared_pressured);
-            let cap = if over_budget || shared_pressured { cap.max(768 << 20) } else { cap };
+            let shared_critical = crate::residency::shared_critical();
+            let used = effective_evict_used(budget, used, crate::pool::texture_room(), room_real, shared_critical);
+            let cap = if over_budget || shared_critical { cap.max(768 << 20) } else { cap };
             let (on, need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);
             EVICTING.store(on, Relaxed);
             SLOT_STATE[0].store(u64::from(on), Relaxed);
@@ -3547,7 +3548,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let all = textures();
     let mut copies = Vec::new();
     let mut raws = std::collections::HashMap::new();
-    let protect_ms = if over_budget || crate::residency::shared_pressured() { 10_000 } else { PROTECT_MS };
+    let protect_ms = if over_budget || crate::residency::shared_critical() { 10_000 } else { PROTECT_MS };
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
         let r = unsafe { &*(at as *const Resource) };
