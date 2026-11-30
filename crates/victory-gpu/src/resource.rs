@@ -2542,6 +2542,18 @@ fn counted_use(used: u64, free_in_blocks: u64, kept: u64) -> u64 {
 #[cfg(any(windows, test))]
 const REAL_MARGIN: u64 = 256 << 20;
 
+/// Modified in VIctory-NVIDIA-LowSpec (2026-12-01, GPL-3.0-or-later): stops
+/// subtracting fragmented pool holes when VRAM is within [`REAL_MARGIN`] of
+/// `budget` (`VICTORY_ROOM_REAL`) or DXGI shared GPU memory is critical.
+#[cfg(any(windows, test))]
+fn effective_evict_free_in_blocks(budget: u64, used: u64, pool_free: u64, room_real: bool, shared_critical: bool) -> u64 {
+    if room_real && (used >= budget.saturating_sub(REAL_MARGIN) || shared_critical) {
+        0
+    } else {
+        pool_free
+    }
+}
+
 /// Since the start: askings of [`room`] that found room by the free space in
 /// texture blocks alone, with the card's memory in use at its budget.
 #[cfg(windows)]
@@ -3379,9 +3391,14 @@ pub(crate) fn let_go_idle() {
         // A flush takes every copy idle that long, whatever the line says.
         _ if flush != 0 => (flush_idle_ms(flush).0, u64::MAX),
         Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept(memory);
+            let free_in_blocks = effective_evict_free_in_blocks(
+                budget,
+                used,
+                crate::pool::texture_room(),
+                crate::toggled!("VICTORY_ROOM_REAL"),
+                crate::residency::shared_critical(),
+            );
+            let used = counted_use(used, free_in_blocks, crate::shadow::card_room_kept() + targets_room_kept(memory));
             let line = room_line(budget).saturating_sub(face_headroom_bytes());
             crate::host::vram_keep_below(budget, used, line)
         }
@@ -4158,13 +4175,21 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             // against eviction's 5,251 MB; on an 8 GB card the waiting
             // textures flicker black). `VICTORY_SLOT_EVICT_KEPT=0`: as
             // before, without them.
+            let shared_critical = crate::residency::shared_critical();
+            let free_in_blocks = effective_evict_free_in_blocks(
+                budget,
+                used,
+                crate::pool::texture_room(),
+                crate::toggled!("VICTORY_ROOM_REAL"),
+                shared_critical,
+            );
             let count_kept = crate::toggled!("VICTORY_SLOT_EVICT_KEPT");
             let counted = if count_kept {
-                queue_use(video, used)
+                counted_use(used, free_in_blocks, crate::shadow::card_room_kept() + targets_room_kept(video))
             } else {
-                used.saturating_sub(crate::pool::texture_room())
+                used.saturating_sub(free_in_blocks)
             };
-            let cap = if over_budget { cap.max(768 << 20) } else { cap };
+            let cap = if over_budget || shared_critical { cap.max(768 << 20) } else { cap };
             let align = count_kept
                 && texture_budget_limit().is_none()
                 && KINDS[1].load(Relaxed) + crate::tiles::given_total() >= texture_floor_bytes(Some(budget));
@@ -4191,7 +4216,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let all = textures();
     let mut copies = Vec::new();
     let mut raws = std::collections::HashMap::new();
-    let protect_ms = if over_budget { 10_000 } else { PROTECT_MS };
+    let protect_ms = if over_budget || crate::residency::shared_critical() { 10_000 } else { PROTECT_MS };
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
         let r = unsafe { &*(at as *const Resource) };
@@ -8840,5 +8865,17 @@ float4 lit() : SV_Target { return 1.0; }
             assert_eq!((footprint.Footprint.Width, footprint.Footprint.Height), (16, 16));
         }
         assert!(host_target(texture.0, 4).is_none(), "beyond both planes");
+    }
+
+    #[test]
+    fn eviction_ignores_fragmented_pool_free_near_budget_or_shared_critical() {
+        const MIB: u64 = 1 << 20;
+        let budget = 7_135 * MIB;
+        let used = 7_207 * MIB;
+        let pool_free = 1_193 * MIB;
+        assert_eq!(super::effective_evict_free_in_blocks(budget, used, pool_free, true, false), 0);
+        assert_eq!(super::effective_evict_free_in_blocks(budget, 6_000 * MIB, pool_free, true, true), 0);
+        assert_eq!(super::effective_evict_free_in_blocks(budget, 5_500 * MIB, 500 * MIB, true, false), 500 * MIB);
+        assert_eq!(super::effective_evict_free_in_blocks(budget, used, pool_free, false, false), pool_free);
     }
 }

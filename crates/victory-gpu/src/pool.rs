@@ -16,6 +16,10 @@
 //! texture's piece comes back when the last reference to the host texture
 //! goes (an object of ours the texture holds says so), a staging buffer's
 //! when the last list that recorded its copy is reset.
+//!
+//! Modified in VIctory-NVIDIA-LowSpec (2026-12-01, GPL-3.0-or-later): enables
+//! `VICTORY_SPARE_SCALE=1`, lowers `VICTORY_RIPE_BLOCKS` to 2, and caps host
+//! spare blocks at `(1, 1)` on low-RAM / low-VRAM hosts.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
@@ -51,7 +55,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let host_low = crate::residency::host_room_low();
     let limit = if host_low { SPARE } else { spares(memory, crate::host::keep_freed() && !pressure) };
-    let texture_limit = texture_spares(memory, limit, spare_scale().then(ahead));
+    let texture_limit = texture_spares(memory, limit, spare_scale(memory).then(ahead));
     SPARES.store(texture_limit, Ordering::Relaxed);
     let critical = crate::residency::critical_commit();
     let (staging_limit, buffers_limit) = host_spares(limit, pressure, host_low, critical);
@@ -81,10 +85,15 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
 }
 
-/// Caps empty texture blocks by the DXGI budget only with VICTORY_SPARE_SCALE=1.
-fn spare_scale() -> bool {
-    static SCALE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SCALE.get_or_init(|| std::env::var_os("VICTORY_SPARE_SCALE").is_some_and(|v| v == "1"))
+/// Caps empty texture blocks by the DXGI budget with `VICTORY_SPARE_SCALE=1`,
+/// or by default on low-VRAM (<= 10 GiB) / low-RAM (< 24 GiB) hosts (`=0` opts out).
+/// Modified in VIctory-NVIDIA-LowSpec (2026-12-01, GPL-3.0-or-later).
+fn spare_scale(memory: Option<[u64; 4]>) -> bool {
+    match std::env::var_os("VICTORY_SPARE_SCALE") {
+        Some(v) if v == "1" => true,
+        Some(v) if v == "0" => false,
+        _ => crate::residency::small_host_ram() || memory.is_some_and(|[budget, ..]| budget != 0 && budget <= (10 << 30)),
+    }
 }
 
 fn texture_spares(memory: Option<[u64; 4]>, limit: usize, ripe_ahead: Option<usize>) -> usize {
@@ -107,7 +116,7 @@ fn texture_spares(memory: Option<[u64; 4]>, limit: usize, ripe_ahead: Option<usi
 fn host_spares(texture_limit: usize, pressure: bool, host_low: bool, critical: bool) -> (usize, usize) {
     if critical {
         (0, 0)
-    } else if pressure || host_low {
+    } else if pressure || host_low || crate::residency::small_host_ram() {
         (1, 1)
     } else {
         (texture_limit.min(STAGING_KEPT), BUFFERS_KEPT)
@@ -198,10 +207,11 @@ pub(crate) fn staging_on() -> bool {
 fn ahead() -> usize {
     static AHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *AHEAD.get_or_init(|| {
+        let default = if crate::residency::small_host_ram() { 2 } else { DEFAULT_RIPE_BLOCKS };
         std::env::var("VICTORY_RIPE_BLOCKS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(DEFAULT_RIPE_BLOCKS)
+            .unwrap_or(default)
     })
 }
 

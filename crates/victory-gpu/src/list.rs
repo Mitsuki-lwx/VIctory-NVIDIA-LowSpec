@@ -8,6 +8,11 @@
 //! Each list records onto a host command list as its methods are called
 //! (decision 0007); draw state lives in `crate::draw`. Methods not
 //! written yet log once with their caller, so a run lists what to do next.
+//!
+//! Modified in VIctory-NVIDIA-LowSpec (2026-12-01, GPL-3.0-or-later): defaults
+//! `VICTORY_LIST_LAZY=1`, caps idle list pool at `(96, 64 MiB)` on `< 24 GiB`
+//! RAM hosts, and exposes `trim_idle_emergency` to drop idle allocators under
+//! DXGI shared GPU memory pressure.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::mem::offset_of;
@@ -386,6 +391,37 @@ pub(crate) fn trim_idle(now: u64) {
     drop(retired);
 }
 
+/// Drops all idle reset host lists and their command allocators immediately under
+/// critical shared GPU memory pressure or `0x8007000E` retry.
+/// Returns non-zero work/bytes reclaimed so OOM retry callers know memory was freed.
+#[cfg(windows)]
+pub(crate) fn trim_idle_emergency() -> u64 {
+    let (retired, bytes) = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let retired: Vec<Idle> = std::mem::take(&mut idle.0);
+        let bytes = idle.1;
+        idle.1 = 0;
+        (retired, bytes)
+    };
+    let count = retired.len() as u64;
+    TRIMMED_LISTS.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+    drop(retired);
+    bytes.max(count)
+}
+
+fn idle_most_for(small_ram: bool) -> (usize, u64) {
+    if small_ram {
+        (96, 64 << 20)
+    } else {
+        IDLE_MOST
+    }
+}
+
+#[cfg(windows)]
+fn idle_most() -> (usize, u64) {
+    idle_most_for(crate::residency::small_host_ram())
+}
+
 // Idle-list trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
 // patch 13 (and the idle trim of its base).
 
@@ -431,11 +467,20 @@ fn pools() -> bool {
 /// with two command allocators that keep their largest recording over a
 /// reset. Left without one, the lists the title keeps and does not reset
 /// for a while hold nothing, and the pool ([`IDLE_MOST`]) caps the rest.
+fn lazy_enabled(env_val: Option<&str>, small_ram: bool) -> bool {
+    match env_val {
+        Some("1") => true,
+        Some("0") => false,
+        _ => small_ram,
+    }
+}
+
 #[cfg(windows)]
 fn lazy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_LIST_LAZY").is_some_and(|v| v == "1");
+        let env_val = std::env::var("VICTORY_LIST_LAZY").ok();
+        let on = lazy_enabled(env_val.as_deref(), crate::residency::small_host_ram());
         if on {
             tracing::info!("submitted lists keep no host list until their reset (VICTORY_LIST_LAZY)");
         }
@@ -482,7 +527,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        let (max_len, max_bytes) = idle_most();
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= max_len {
             // Its submission has run: its prelude and read-backs serve another list.
             host.give_prelude();
             host.recycle_read_backs();
@@ -493,7 +539,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if idle.0.len() < max_len && idle.1 + bytes <= max_bytes {
             let now = crate::host::now_ms();
             idle.0.push(Idle(host, bytes, now));
             idle.1 += bytes;
@@ -5058,5 +5104,15 @@ mod bar_scratch_tests {
         assert!(g.buffers.is_empty() && g.globals.is_empty() && g.uavs.is_empty());
         g.buffers.push(buffer_barrier());
         g.clear();
+    }
+
+    #[test]
+    fn lowspec_list_pool_caps_and_lazy_default() {
+        assert!(super::lazy_enabled(None, true));
+        assert!(!super::lazy_enabled(None, false));
+        assert!(!super::lazy_enabled(Some("0"), true));
+        assert!(super::lazy_enabled(Some("1"), false));
+        assert_eq!(super::idle_most_for(true), (96, 64 << 20));
+        assert_eq!(super::idle_most_for(false), (512, 256 << 20));
     }
 }

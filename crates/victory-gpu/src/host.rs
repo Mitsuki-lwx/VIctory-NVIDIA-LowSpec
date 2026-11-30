@@ -4,6 +4,11 @@
 //! shortcut: every submission is waited for, so CPU and GPU never overlap
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
+//!
+//! Modified in VIctory-NVIDIA-LowSpec (2026-12-01, GPL-3.0-or-later): defaults
+//! `VICTORY_ALLOCATOR_TRIM_S` to 10 s on `< 24 GiB` RAM hosts, drains all L0
+//! spares/idle command allocators in `free_all_spares()` and on critical shared
+//! GPU pressure, and retries `shared_buffer_own` after `0x8007000E`.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -928,7 +933,11 @@ fn sweep() {
     let pressured = crate::residency::pressured();
     if pressured {
         if idle_reclaim() {
-            crate::list::trim_idle(now);
+            if crate::residency::shared_critical() {
+                crate::list::trim_idle_emergency();
+            } else {
+                crate::list::trim_idle(now);
+            }
         }
         trim_spare_uploads();
         trim_spare_chunks();
@@ -2463,6 +2472,10 @@ fn lazy_prelude() -> bool {
 /// seconds the spare scratch chunks nobody took all that while
 /// ([`Spare::trim`]). A title list executed again without a reset keeps
 /// its allocator: only resets swap.
+fn default_allocator_trim_secs(small_ram: bool) -> u64 {
+    if small_ram { 10 } else { 30 }
+}
+
 pub(crate) fn allocator_trim() -> Option<u64> {
     static S: OnceLock<Option<u64>> = OnceLock::new();
     *S.get_or_init(|| {
@@ -2470,7 +2483,7 @@ pub(crate) fn allocator_trim() -> Option<u64> {
             std::env::var("VICTORY_ALLOCATOR_TRIM_S")
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(30u64)
+                .unwrap_or_else(|| default_allocator_trim_secs(crate::residency::small_host_ram()))
                 .clamp(5, 3600)
         })
     })
@@ -3866,6 +3879,10 @@ fn free_all_spares() -> u64 {
     // Freed outside the locks.
     drop(chunks);
     drop(uploads);
+    bytes = bytes.saturating_add(send::free_all());
+    uav_pool::trim_uav_spare_to(0);
+    crate::texback::trim_read_backs();
+    bytes = bytes.saturating_add(crate::list::trim_idle_emergency());
     bytes
 }
 
@@ -17984,6 +18001,34 @@ impl Host {
     pub(crate) fn shared_buffer_own(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
+        static SHARED_RETRIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let (made, freed) = make_or_free_and_retry(|| self.make_shared_buffer(size), free_all_spares);
+        if freed > 0 && made.is_ok() {
+            let times = SHARED_RETRIED.fetch_add(1, Ordering::Relaxed) + 1;
+            if times.is_power_of_two() {
+                tracing::warn!(
+                    size,
+                    freed_mb = freed >> 20,
+                    times,
+                    "a shared buffer refused for want of memory (0x8007000E) was made once the spares were freed"
+                );
+            }
+        }
+        match made {
+            Ok((buffer, data)) => {
+                crate::residency::placed(&buffer, size);
+                Some((buffer, data))
+            }
+            Err(e) => {
+                crate::residency::allocation_error(&e);
+                tracing::warn!(error = %e, size, "no shared buffer");
+                None
+            }
+        }
+    }
+
+    /// [`Host::shared_buffer_own`]'s one try.
+    fn make_shared_buffer(&self, size: u64) -> windows::core::Result<(ID3D12Resource, *mut u8)> {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -18030,17 +18075,8 @@ impl Host {
         {
             crate::book::made(b, || "a shared buffer".into());
         }
-        match made {
-            Ok(()) => {
-                let buffer = buffer?;
-                crate::residency::placed(&buffer, size);
-                Some((buffer, data.cast()))
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, size, "no shared buffer");
-                None
-            }
-        }
+        made?;
+        Ok((buffer.ok_or_else(windows::core::Error::empty)?, data.cast()))
     }
 
     /// Whether buffers can lie in the card's memory and be mapped by the CPU
@@ -20299,7 +20335,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
             seed.list.SetComputeRootShaderResourceView(1, shadow_buf.GetGPUVirtualAddress());
             seed.list.SetComputeRootUnorderedAccessView(2, before_buf.GetGPUVirtualAddress());
             seed.list.SetComputeRootUnorderedAccessView(3, differs_buf.GetGPUVirtualAddress());
-            card_pass(&seed.list, &span, 128 * 1024, 0, 0);
+            card_pass(&seed.list, &span, 128 * 1024, 0, 0, [0; 3]);
         }
         seed.close();
 
@@ -20325,7 +20361,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
             check.list.SetComputeRootShaderResourceView(1, shadow_buf.GetGPUVirtualAddress());
             check.list.SetComputeRootUnorderedAccessView(2, before_buf.GetGPUVirtualAddress());
             check.list.SetComputeRootUnorderedAccessView(3, differs_buf.GetGPUVirtualAddress());
-            card_pass(&check.list, &span, 128 * 1024, 0, 1);
+            card_pass(&check.list, &span, 128 * 1024, 0, 1, [0; 3]);
         }
         check.close();
 
@@ -20626,6 +20662,12 @@ void main(uint3 tid : SV_DispatchThreadID) {
             after_sub_us * SUBS_PER_FRAME as f64,
             before_ns / after_ns,
         );
+    }
+
+    #[test]
+    fn allocator_trim_period_shortens_on_small_hosts() {
+        assert_eq!(super::default_allocator_trim_secs(true), 10);
+        assert_eq!(super::default_allocator_trim_secs(false), 30);
     }
 }
 

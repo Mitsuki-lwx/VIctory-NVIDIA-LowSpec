@@ -1,3 +1,31 @@
+# VIctory-NVIDIA-LowSpec (8 GB VRAM + 16 GB RAM Edition)
+
+> **Low-spec edition** of [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA),
+> licensed under **GNU GPL v3.0 or later** ([LICENSE](LICENSE)). Modified on 2026-12-01 specifically
+> for **8 GB VRAM NVIDIA RTX GPUs (e.g. RTX 4060 Laptop)** paired with **16 GB system RAM**.
+>
+> ### `v0.3.0-lowspec` (2026-12-01) — Sync Upstream `c71899d9` Visual/FPS Fixes + Low-Spec Memory Guards
+> - **Synced Upstream Visual & GPU Fixes (`trustno1-coder/VIctory-NVIDIA@c71899d9`)**:
+>   imports PR `#3896` (particle `lightAtlas` local waves avoiding 258-VGPR spills indoors), PR `#3874`
+>   (occluded shadow rays removing white dot grids), PR `#3844` (`PS_IntegrateEnvBRDF` full loop),
+>   PR `#3780` (gray stand-in for waiting 1D/3D/cube textures instead of black), PR `#3840` (pinned
+>   deferred texture flips), PR `#3848` + `2fb0d44d` (aligned `slot_evict` breaking texture queue
+>   starvation deadlocks), PR `#3818` (`VICTORY_RANGE_MEMO=1`), PR `#3838` (`VICTORY_UNIFIED_BACK`),
+>   PR `#3850` (`VICTORY_MAP_ONCE=1`), PR `#3824` (`VICTORY_CARD_CPU_FILE=1`), and PR `#3416`
+>   (hybrid CPU worker scheduling).
+> - **Safe Low-Spec Overrides Against `c71899d9` High-VRAM Defaults** (`apps/victory/src/play.rs`, `Play-LowSpec-8GB.cmd`):
+>   forces `VICTORY_CARD_ALL=0`, `VICTORY_COMPILE_MEMORY=1`, `VICTORY_TEXTURE_SOFT_MB=2048`,
+>   `VICTORY_TEXTURE_ROOM_PERCENT=80`, `VICTORY_SAMPLED_EVICT=0`, `VICTORY_MAP_ONCE=1`,
+>   `Series S + DLSS Quality (720p -> 1080p)`, while preserving F1 menu and `--set` overrides.
+> - **L0 Shared-Memory & Low-VRAM Runtime Guards** (`residency.rs`, `shadow.rs`, `resource.rs`, `list.rs`, `pool.rs`, `procmem.rs`, `host.rs`, `host/send.rs`):
+>   DXGI shared GPU pressure/critical gates, BAR routing protection on `< 10 GiB` VRAM,
+>   `1024 MiB` BAR window cap, pageable CPU mirror fallback (`VICTORY_CARD_CPU_HEAP=1`),
+>   `VICTORY_LIST_LAZY=1` + `10 s` allocator trim, `64 MiB` send spares, emergency spare/list
+>   reclaim on `0x8007000E`, adaptive `procmem` backoff, and `effective_evict_free_in_blocks`
+>   near budget or shared-memory criticality.
+
+---
+
 # VIctory on NVIDIA
 
 > **Reporting a problem?** Please attach **both** logs from the run that went

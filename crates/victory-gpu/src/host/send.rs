@@ -167,11 +167,13 @@ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 /// fraction of it on a small host: these sit in L0, and with under 24 GiB of
 /// RAM the L0 caches of ours add up past the 8 GiB Windows gives the card
 /// (issue #1520).
+// Modified in VIctory-NVIDIA-LowSpec (2026-12-01, GPL-3.0-or-later): halved
+// small-host upload spare cap to 64 MiB and added `free_all` for OOM retry.
 fn kept() -> u64 {
     match (on_card(), crate::residency::small_host_ram()) {
         (true, true) => 64 << 20,
         (true, false) => 256 << 20,
-        (false, true) => 128 << 20,
+        (false, true) => 64 << 20,
         (false, false) => 768 << 20,
     }
 }
@@ -182,13 +184,29 @@ fn kept() -> u64 {
 pub(super) fn trim() {
     let critical = crate::residency::critical_commit();
     let floor = if critical { 0 } else { 16 << 20 };
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    while spare.iter().map(|m| m.size).sum::<u64>() > floor && !spare.is_empty() {
-        spare.remove(0);
+    let mut freed = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        while spare.iter().map(|m| m.size).sum::<u64>() > floor && !spare.is_empty() {
+            freed.push(spare.remove(0));
+        }
     }
+    drop(freed);
     if critical {
         SPARE_PLANS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
+}
+
+/// Frees every spare send buffer immediately (for `0x8007000E` retry) outside the lock.
+pub(super) fn free_all() -> u64 {
+    let freed = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *spare)
+    };
+    SPARE_PLANS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let bytes: u64 = freed.iter().map(|m| m.size).sum();
+    drop(freed);
+    bytes
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through

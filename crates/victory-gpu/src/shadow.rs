@@ -14,6 +14,11 @@
 //! date (vertex and index buffer views, constant buffers in tables, root
 //! descriptors, buffer views in tables); buffers read through directly
 //! indexed heaps keep what their first use copied.
+//!
+//! Modified in VIctory-NVIDIA-LowSpec (2026-12-01, GPL-3.0-or-later): defaults
+//! `CardCpu` mirrors out of L0 on `< 24 GiB` RAM hosts, caps BAR-mapped windows
+//! at `1024 MiB` on `< 10 GiB` VRAM + `< 24 GiB` RAM hosts, and shortens idle
+//! window lifetime under DXGI shared GPU memory pressure.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -178,10 +183,35 @@ pub(crate) fn cpu_mirror_files(folder: std::path::PathBuf) -> std::io::Result<()
     CPU_MIRROR_FILES.set(folder).map_err(|_| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "CPU mirror folder already configured"))
 }
 
+fn private_cpu_mirror_enabled(env_val: Option<&str>, small_ram: bool, file_backed: bool, own_sends: bool, upcheck: bool) -> bool {
+    if !own_sends || upcheck {
+        return false;
+    }
+    if file_backed {
+        return env_val != Some("0");
+    }
+    match env_val {
+        Some("1") => true,
+        Some("0") => false,
+        _ => small_ram,
+    }
+}
+
 impl CardCpu {
     fn private_enabled() -> bool {
-        (CPU_MIRROR_FILES.get().is_some() || crate::asked_for!("VICTORY_CARD_CPU_HEAP"))
-            && crate::host::own_sends() && !crate::host::upcheck::on()
+        static ASKED: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+        let env_val = *ASKED.get_or_init(|| match std::env::var("VICTORY_CARD_CPU_HEAP").ok().as_deref() {
+            Some("1") => Some("1"),
+            Some("0") => Some("0"),
+            _ => None,
+        });
+        private_cpu_mirror_enabled(
+            env_val,
+            crate::residency::small_host_ram(),
+            CPU_MIRROR_FILES.get().is_some(),
+            crate::host::own_sends(),
+            crate::host::upcheck::on(),
+        )
     }
 
     fn allocate(size: u64) -> Option<(Self, *mut u8)> {
@@ -899,16 +929,29 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
 ///
 /// Windows go there while a fifth of the card's budget is free, as with
 /// [`window_room_for`], which this comes before.
+fn low_vram_window_mapped_cap(default_mb: u64, shared_small: bool, small_ram: bool, own_vram_budget: Option<u64>) -> u64 {
+    const TEN_GIB: u64 = 10 << 30;
+    if !shared_small && small_ram && own_vram_budget.is_some_and(|b| b != 0 && b < TEN_GIB) {
+        default_mb.min(1024)
+    } else {
+        default_mb
+    }
+}
+
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        let big_card = host()
+        let own_vram_budget = host()
             .and_then(|host| host.video_memory())
-            .is_some_and(|[budget, ..]| budget >= WINDOW_MAPPED_BIG_CARD);
-        let unset = window_mapped_default(
-            crate::residency::shared_is_small(),
-            crate::residency::small_host_ram(),
-            big_card,
+            .map(|[budget, ..]| budget);
+        let shared_small = crate::residency::shared_is_small();
+        let small_ram = crate::residency::small_host_ram();
+        let big_card = own_vram_budget.is_some_and(|budget| budget >= WINDOW_MAPPED_BIG_CARD);
+        let unset = low_vram_window_mapped_cap(
+            window_mapped_default(shared_small, small_ram, big_card),
+            shared_small,
+            small_ram,
+            own_vram_budget,
         );
         std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(unset) << 20
     })
@@ -5609,7 +5652,12 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        if crate::residency::shared_critical() {
+            idle_ms = idle_ms.min(1_000);
+        } else if crate::residency::shared_pressured() {
+            idle_ms = idle_ms.min(2_000);
+        }
         let card_ms = card_windows_idle_ms();
         let idle: Vec<(u64, u64)> = map
             .iter()
@@ -11540,5 +11588,30 @@ mod overlapping_tests {
         for_each_overlapping(u64::MAX - 1, 4096, |_| seen += 1);
         assert_eq!(seen, 0);
         assert!(peek_overlapping(u64::MAX - 1, 4096).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod lowspec_shadow_tests {
+    use super::{low_vram_window_mapped_cap, private_cpu_mirror_enabled};
+
+    #[test]
+    fn cpu_mirror_defaults_to_private_heap_on_small_ram_hosts() {
+        assert!(private_cpu_mirror_enabled(None, true, false, true, false));
+        assert!(!private_cpu_mirror_enabled(None, false, false, true, false));
+        assert!(private_cpu_mirror_enabled(None, false, true, true, false));
+        assert!(!private_cpu_mirror_enabled(Some("0"), true, true, true, false));
+        assert!(private_cpu_mirror_enabled(Some("1"), false, false, true, false));
+        assert!(!private_cpu_mirror_enabled(Some("1"), true, true, false, false));
+        assert!(!private_cpu_mirror_enabled(Some("1"), true, true, true, true));
+    }
+
+    #[test]
+    fn bar_window_cap_shrinks_on_8gb_vram_hosts() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(low_vram_window_mapped_cap(3072, false, true, Some(7 * GIB)), 1024);
+        assert_eq!(low_vram_window_mapped_cap(3072, false, true, Some(12 * GIB)), 3072);
+        assert_eq!(low_vram_window_mapped_cap(4096, false, false, Some(15 * GIB)), 4096);
+        assert_eq!(low_vram_window_mapped_cap(4096, true, true, Some(12 * GIB)), 4096);
     }
 }

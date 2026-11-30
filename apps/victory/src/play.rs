@@ -1226,6 +1226,50 @@ pub(crate) struct Ready {
     pub(crate) warmup_mark: Option<PathBuf>,
 }
 
+/// Detects whether this PC has <= 8.5 GiB dedicated GPU VRAM or < 20 GiB system RAM.
+/// Added in VIctory-NVIDIA-LowSpec (2026-12-01, GPL-3.0-or-later).
+fn detect_low_spec_host() -> bool {
+    let low_ram = victory_hle::streamline::ram_and_page_files().is_some_and(|(ram, _)| ram < 20 * (1u64 << 30));
+    let low_vram = victory_shader::emit::host::hardware_adapter().is_some_and(|(_, _, vram)| vram != 0 && vram <= 8_704 * (1u64 << 20));
+    low_ram || low_vram
+}
+
+/// Applies low-VRAM / low-RAM defaults when not overridden by `victory-settings.txt` or `--set`.
+/// Forces Series S + DLSS Quality (720p -> 1080p) + memory-safe overrides against
+/// upstream `c71899d9` defaults that exceed 8 GB VRAM / 16 GB RAM (`VICTORY_CARD_ALL=0`,
+/// `VICTORY_COMPILE_MEMORY=1`, `VICTORY_TEXTURE_SOFT_MB=2048`, `VICTORY_TEXTURE_ROOM_PERCENT=80`).
+fn apply_low_spec_defaults(o: &mut Play, menu: &[(String, String)], low_spec: bool) {
+    if !low_spec {
+        return;
+    }
+    let has_menu = |k: &str| menu.iter().any(|(n, _)| n == k);
+    if !has_menu("VICTORY_MENU_CONSOLE") && !o.series_s {
+        o.series_s = true;
+        if o.framegen_ready {
+            o.framegen_ready = false;
+        }
+    }
+    for (k, v) in [
+        ("VICTORY_CARD_ALL", "0"),
+        ("VICTORY_COMPILE_MEMORY", "1"),
+        ("VICTORY_TEXTURE_SOFT_MB", "2048"),
+        ("VICTORY_TEXTURE_ROOM_PERCENT", "80"),
+        ("VICTORY_SAMPLED_EVICT", "0"),
+        ("VICTORY_MAP_ONCE", "1"),
+        ("VICTORY_POOL_SMALL", "1"),
+        ("VICTORY_SPARE_SCALE", "1"),
+        ("VICTORY_RIPE_BLOCKS", "2"),
+        ("VICTORY_CARD_CPU_HEAP", "1"),
+        ("VICTORY_LIST_LAZY", "1"),
+        ("VICTORY_ALLOCATOR_TRIM_S", "10"),
+    ] {
+        let in_more = o.more.iter().any(|m| m.split_once('=').is_some_and(|(n, _)| n.trim() == k));
+        if !has_menu(k) && !in_more {
+            o.more.push(format!("{k}={v}"));
+        }
+    }
+}
+
 /// Finds the title, puts the settings into the environment and names the
 /// log file (`VICTORY_LOG_FILE`). Called first thing, before any thread of
 /// ours is started and before logging is set up.
@@ -1257,6 +1301,13 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
     let menu_file = home.join("victory-settings.txt");
     let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    let mut o = o.clone();
+    let low_spec = detect_low_spec_host();
+    if low_spec {
+        println!("Low-spec preset active (<= 8.5 GiB VRAM or < 20 GiB RAM): Series S + DLSS Quality + memory-safe defaults (F1 / --set still override).");
+    }
+    apply_low_spec_defaults(&mut o, &menu, low_spec);
+    let o = &o;
     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
     let (planned, _) = settings(o, &menu, Some(Path::new(".")));
     let uses_pc_fsr = planned.get("VICTORY_PC_FSR").is_some_and(|v| v == "1");
@@ -2046,5 +2097,30 @@ VICTORY_MENU_S_RES=360
         assert_eq!(memory_warning(32 * GB, &files(&[r"C:\pagefile.sys 16384 20480"])), None, "52 GB");
         assert_eq!(memory_warning(64 * GB, &[]), None);
         assert_eq!(memory_warning(16 * GB, &files(&[r"?:\pagefile.sys"])), None);
+    }
+
+    #[test]
+    fn low_spec_defaults_apply_without_overriding_menu_or_cli() {
+        let mut o = options();
+        apply_low_spec_defaults(&mut o, &[], true);
+        assert!(o.series_s);
+        assert_eq!(o.dlss, "quality");
+        assert!(o.more.iter().any(|m| m == "VICTORY_CARD_ALL=0"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_COMPILE_MEMORY=1"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_TEXTURE_SOFT_MB=2048"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_TEXTURE_ROOM_PERCENT=80"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_SAMPLED_EVICT=0"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_MAP_ONCE=1"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_CARD_CPU_HEAP=1"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_LIST_LAZY=1"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_ALLOCATOR_TRIM_S=10"));
+
+        let mut o2 = options();
+        let menu = parse_menu("VICTORY_MENU_CONSOLE=series-x\r\nVICTORY_TEXTURE_ROOM_PERCENT=70\r\n");
+        apply_low_spec_defaults(&mut o2, &menu, true);
+        assert!(!o2.series_s);
+        assert!(!o2.more.iter().any(|m| m.starts_with("VICTORY_TEXTURE_ROOM_PERCENT=")));
+        assert!(o2.more.iter().any(|m| m == "VICTORY_CARD_ALL=0"));
+        assert!(o2.more.iter().any(|m| m == "VICTORY_CARD_CPU_HEAP=1"));
     }
 }
