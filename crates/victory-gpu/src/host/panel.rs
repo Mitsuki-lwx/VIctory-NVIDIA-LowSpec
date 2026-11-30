@@ -10,7 +10,7 @@
 //! buffer, behind the title's picture: saved frames and the frame recorder
 //! see the title's own.
 
-use std::sync::OnceLock;
+use std::sync::{Once, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -68,6 +68,22 @@ fn pressed() -> bool {
     // SAFETY: plain queries; room for the answer.
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
     process == std::process::id()
+}
+
+/// The F3 key, gathered on a thread of its own every 10 ms: a frame lasts
+/// 50 ms and more, and a short press would fall between two presents and
+/// never toggle the panel (the settings menu's keys run on one for the
+/// same reason).
+fn watch_f3() {
+    static WATCH: Once = Once::new();
+    WATCH.call_once(|| {
+        let _ = std::thread::Builder::new().name("panel keys".into()).spawn(|| loop {
+            std::thread::sleep(Duration::from_millis(10));
+            if pressed() {
+                shown().fetch_xor(true, Ordering::Relaxed);
+            }
+        });
+    });
 }
 
 /// F8 or F7 was pressed since the last call, with one of our windows in
@@ -146,7 +162,7 @@ fn graph_lit(graphs: &[Vec<f32>], shape: Shape, x: u32, below: u32) -> bool {
         return false;
     }
     if within == GRAPH - 1 {
-        return x % 2 == 0;
+        return x.is_multiple_of(2);
     }
     let Some(samples) = graphs.get(i) else {
         return false;
@@ -338,7 +354,15 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u3
         Some((_, scene, out, _)) => format!("SCENE {}  OUTPUT {}", size(scene), size(out)),
         None => format!("OUTPUT {}", size([output.0, output.1])),
     };
-    let rays = if std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") { "RAY TRACING ON" } else { "RAY TRACING OFF" };
+    // Which ray tracing runs: the card's own (DXR, `VICTORY_HW_RT=1`), ours
+    // in shaders (`VICTORY_BVH_BUILDER=1`), or none.
+    let rays = if crate::hwrt::active() {
+        "RAY TRACING HARDWARE (DXR)"
+    } else if std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") {
+        "RAY TRACING SOFTWARE"
+    } else {
+        "RAY TRACING OFF"
+    };
     let [cpu, free] = pc_lines(pc);
     vec![
         format!("FPS {fps:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}"),
@@ -467,6 +491,8 @@ pub(super) struct Panel {
     changed: bool,
     buffers: Option<Buffers>,
     failed: bool,
+    /// The picture the failed buffers were for: a change of it tries again.
+    failed_at: Option<(DXGI_FORMAT, u32)>,
     /// The picture's size, as the last draw had it.
     output: (u32, u32),
     /// The graphs' samples, 0 to 1 of their scales ([`GRAPHS`]).
@@ -477,6 +503,7 @@ pub(super) struct Panel {
 
 impl Panel {
     pub(super) fn new() -> Panel {
+        watch_f3();
         let now = Instant::now();
         Panel {
             since: now,
@@ -489,6 +516,7 @@ impl Panel {
             changed: false,
             buffers: None,
             failed: false,
+            failed_at: None,
             output: (0, 0),
             history: vec![Vec::new(); GRAPHS as usize],
             cpu: None,
@@ -523,18 +551,17 @@ impl Panel {
         if let Some(kind) = flush_pressed() {
             crate::resource::ask_flush(kind);
         }
-        if pressed() {
-            shown().fetch_xor(true, Ordering::Relaxed);
-        }
         if !shown().load(Ordering::Relaxed) {
             self.frames = 0;
             return;
         }
         let now = Instant::now();
-        if self.frames == 0 && now - self.last > 2 * EVERY {
-            // (Shown from here on.)
+        if self.frames == 0 {
+            // Shown from here on, whatever the hidden gap was: a window
+            // that keeps it in `since` and `last` prints the gap as a
+            // frame time (the panel re-shown within a second printed
+            // about a second a frame) and spreads the counters over it.
             (self.since, self.last, self.worst, self.before) = (now, now, 0.0, Counters::now());
-            self.frames = 0;
         }
         self.frames += 1;
         self.worst = self.worst.max((now - self.last).as_secs_f64() * 1e3);
@@ -567,7 +594,13 @@ impl Panel {
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
     ) {
-        if !shown().load(Ordering::Relaxed) || self.lines.is_empty() || self.failed {
+        // A failed making of the buffers gives up on this picture only: a
+        // resize (or a format change) tries again.
+        let scale = scale(height);
+        if self.failed && self.failed_at == Some((format, scale)) {
+            return;
+        }
+        if !shown().load(Ordering::Relaxed) || self.lines.is_empty() {
             return;
         }
         let began = Instant::now();
@@ -575,12 +608,12 @@ impl Panel {
         // Not the title's: the frame recorder leaves it out.
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
-        let scale = scale(height);
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
             // (What the card may still read stays: a picture's size changes once or twice in a run.)
             std::mem::forget(self.buffers.take());
             self.buffers = Buffers::new(host, PANEL, format, scale);
             self.failed = self.buffers.is_none();
+            self.failed_at = self.failed.then_some((format, scale));
             self.changed = true;
         }
         let Some(buffers) = &mut self.buffers else { return };
@@ -940,6 +973,28 @@ impl Notice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A panel re-shown within a second starts its window over: the hidden
+    /// gap is not a frame time (`LONGEST` printed about a second), and the
+    /// counters are not spread over it.
+    #[test]
+    fn a_re_shown_panel_starts_its_window_over() {
+        let was = shown().load(Ordering::Relaxed);
+        shown().store(true, Ordering::Relaxed);
+        let mut p = Panel::new();
+        p.frame(false);
+        // Hidden again, its window frozen where the hide caught it.
+        shown().store(false, Ordering::Relaxed);
+        p.frame(false);
+        p.last -= Duration::from_millis(800);
+        p.since -= Duration::from_millis(800);
+        // Re-shown within the second: the window starts over.
+        shown().store(true, Ordering::Relaxed);
+        p.frame(false);
+        assert_eq!(p.worst, 0.0, "the hidden gap became a frame time");
+        assert_eq!(p.frames, 1);
+        shown().store(was, Ordering::Relaxed);
+    }
 
     /// Every character the lines use has its own picture, and no two look
     /// alike.

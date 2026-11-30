@@ -5,6 +5,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 /// Seven rows of five dots, the leftmost the highest bit.
 #[rustfmt::skip]
+#[allow(unreachable_patterns, clippy::match_overlapping_arm)]
 pub(super) const fn glyph(c: u8) -> [u8; 7] {
     match c {
         b'0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
@@ -52,7 +53,6 @@ pub(super) const fn glyph(c: u8) -> [u8; 7] {
         b'<' => [0b00010, 0b00100, 0b01000, 0b10000, 0b01000, 0b00100, 0b00010],
         b'*' => [0, 0b00100, 0b10101, 0b01110, 0b10101, 0b00100, 0],
         b':' => [0, 0b01100, 0b01100, 0, 0b01100, 0b01100, 0],
-        b'%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
         b'_' => [0, 0, 0, 0, 0, 0, 0b11111],
         b'=' => [0, 0, 0b11111, 0, 0b11111, 0, 0],
         b'(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],

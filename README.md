@@ -1,46 +1,3 @@
-# VIctory-NVIDIA-LowSpec (8 GB VRAM + 16 GB RAM Edition)
-
-> **Low-spec edition** of [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA),
-> licensed under **GNU GPL v3.0 or later** ([LICENSE](LICENSE)). Modified on 2026-11-30 specifically
-> for **8 GB VRAM NVIDIA RTX GPUs (e.g. RTX 4060 Laptop)** paired with **16 GB system RAM**.
->
-> ### What this edition changes (vs. upstream `trustno1-coder/VIctory-NVIDIA`)
-> 1. **Shared GPU Memory (L0) Guard & BAR Protection** (`crates/victory-gpu/src/residency.rs`): monitors
->    DXGI non-local (shared GPU) memory usage (`78%` pressure / `88%` critical) to throttle upload
->    growth before hitting Windows' half-RAM shared limit (`0x8007000E`), and stops routing 4 GiB
->    BAR windows/sends into VRAM on `<= 8 GB` cards.
-> 2. **Aligned Eviction Accounting** (`crates/victory-gpu/src/resource.rs`): stops subtracting
->    fragmented texture-pool holes during `slot_evict` / `let_go_idle` when VRAM is near/over
->    budget or shared memory is pressured (addresses `#3680`).
-> 3. **Tighter Low-Spec Pool Defaults** (`crates/victory-gpu/src/pool.rs`): enables
->    `VICTORY_SPARE_SCALE=1` by default on `<= 10 GiB` VRAM / `< 24 GiB` RAM, defaults
->    `VICTORY_RIPE_BLOCKS=2`, and caps idle host upload/staging spare blocks at `1`.
-> 4. **Adaptive `procmem` Walk Backoff** (`crates/victory-gpu/src/procmem.rs`): backs off
->    `VirtualQuery` address-space scans from 5 s to 30–60 s on fragmented 16 GB hosts where scans
->    took ~800 ms across 100k+ regions.
-> 5. **Auto Low-Spec Preset & One-Click Launcher** (`apps/victory/src/play.rs`, `Play-LowSpec-8GB.cmd`):
->    automatically defaults `<= 8.5 GiB` VRAM or `< 20 GiB` RAM hosts to `Series S` + DLSS
->    Performance + frame generation off + `VICTORY_TEXTURE_ROOM_PERCENT=74`, `VICTORY_POOL_SMALL=1`,
->    `VICTORY_SAMPLED_EVICT=1`, `VICTORY_CARD_CPU_HEAP=1`, `VICTORY_LIST_LAZY=1`,
->    `VICTORY_ALLOCATOR_TRIM_S=10`, while keeping F1 menu and `--set` overrides fully working.
->
-> ### `v0.2.0-lowspec` (2026-11-30) — Eliminate DXGI L0 `0x8007000E` & Texture Thrash
-> - **Private Pageable CPU Mirrors (`VICTORY_CARD_CPU_HEAP=1` default on `< 24 GiB` RAM)**:
->   `crates/victory-gpu/src/shadow.rs` keeps two-sided card buffer CPU mirrors in pageable process
->   memory (`VirtualAlloc`) when `VICTORY_SEND_OWN=1`, removing ~1–1.5 GB from DXGI shared GPU memory (L0).
-> - **Lazy Command Lists & Tighter Allocator Trim** (`crates/victory-gpu/src/list.rs`, `host.rs`):
->   defaults `VICTORY_LIST_LAZY=1`, caps idle list pool at `96` / `64 MiB`, and trims command
->   allocators every `10 s` on `< 24 GiB` hosts, with emergency full-pool drain under critical shared pressure.
-> - **Full L0 `0x8007000E` Retry & Send-Spare Cap** (`crates/victory-gpu/src/host.rs`, `host/send.rs`):
->   halves small-host send spares to `64 MiB`, adds `free_all_spares()` recovery to `shared_buffer_own()`,
->   and also drains send/UAV/readback/idle-list caches on retry.
-> - **Balanced VRAM/L0 Window Cap & Anti-Thrash Eviction** (`crates/victory-gpu/src/shadow.rs`, `resource.rs`):
->   caps BAR windows at `1280 MiB` on `< 10 GiB` VRAM + `< 24 GiB` RAM hosts, shortens idle shadow
->   lifetime under shared pressure (`1–2 s`), raises low-spec `VICTORY_TEXTURE_ROOM_PERCENT` to `74`,
->   and restricts aggressive `effective_evict_used` / `protect_ms` to `shared_critical()`.
-
----
-
 # VIctory on NVIDIA
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
@@ -198,8 +155,9 @@ on the `host device on the card` line in the play log to see which GPU it chose.
 
 In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save and restart to apply it. Auto keeps the mixed input behavior. Keyboard uses keyboard gamepad emulation. Mouse capture remains a separate setting for Auto and Keyboard. Gamepad accepts XInput and uses native Sony HID when XInput is unavailable. DualSense (Native) reads the original DualSense and DualSense Edge over USB or Bluetooth, even if a virtual XInput pad is present.
 
-- **F1** brings up the settings menu (arrow keys pick and change, Enter does
-  it): DLSS, frame generation, frame rate cap, `VEHICLE AUTO-CENTER`, and more.
+- **F1** brings up the settings menu (arrow keys + Enter, or mouse hover,
+  left-click `<`/`>`/actions, right-click back/close, and scroll wheel): DLSS,
+  frame generation, frame rate cap, `VEHICLE AUTO-CENTER`, and more.
 - For controller navigation in F1, set `VICTORY_MENU_PAD=menu` before
   launch. Open F1 with the keyboard or a spare controller button mapped
   to F1 in your input software. On the physical pad in slot 0, D-pad
@@ -245,7 +203,14 @@ In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save
   - **Camera & menus**: raw mouse deltas drive 1:1 camera radians with native
     ADS/zoom scaling, and automatically release/restore the cursor on the Pause
     menu, Map, Shop/Modal UI, and the **F1** overlay (click back in to re-lock
-    without firing).
+    without firing or aiming).
+  - **World Map (`VICTORY_MENU_MOUSE=1` by default)**: drag with `LMB` (past
+    4 px threshold) or `MMB` for 1:1 cursor-anchored panning, `LMB` click =
+    `A` (select / waypoint), `MMB` click = `X`, `RMB` = `B` (back), wheel =
+    native cursor-pivot zoom in/out, `Mouse4`/`Mouse5` = `LB`/`RB` tabs.
+  - **In-game menus (`VICTORY_MENU_MOUSE=1` by default)**: hover mouse to
+    select menu items, `LMB` = `A` (select), `RMB` = `B` (back), scroll wheel =
+    fast D-pad `Up` / `Down`, `Mouse4`/`Mouse5` = `LB` / `RB` tabs.
   - **On foot / aircraft**: `WASD` move/pitch, `LMB` = RT (fire), `RMB` = LT
     (aim), `MMB` / `H` / `Ctrl` = R3, `Shift` / `F` = L3, `Space` / `Enter` = A,
     `R` / `Backspace` = B, `X` / `Y`, `Q` = LB, `E` = RB, `Esc` = Menu,
@@ -260,10 +225,11 @@ In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save
     (look behind), and when the radial wheel is closed `RMB` = LB / `LMB` = RB.
   - **Tuning env vars**: `VICTORY_MOUSE_SENS` (default `0.0015`),
     `VICTORY_MOUSE_INVERT_Y=1`, `VICTORY_WHEEL_SENS` (default `0.008`),
-    `VICTORY_WHEEL_SCROLL_INVERT=1`, `VICTORY_VEHICLE_AUTO_CENTER=1`,
-    `VICTORY_NATIVE_MOUSE=0`. With native aiming disabled, the existing
-    **F1 > MOUSE AND KEYBOARD** mode uses the custom keys and sensitivity in
-    `bindings.ini`.
+    `VICTORY_WHEEL_SCROLL_INVERT=1`, `VICTORY_MAP_DRAG_SENS` (default `2.5`),
+    `VICTORY_MAP_DRAG_INVERT=1`, `VICTORY_MENU_MOUSE=0`,
+    `VICTORY_VEHICLE_AUTO_CENTER=1`, `VICTORY_NATIVE_MOUSE=0`. With native
+    aiming disabled, the existing **F1 > MOUSE AND KEYBOARD** mode uses the
+    custom keys and sensitivity in `bindings.ini`.
 
 **Building it yourself instead**
 
@@ -618,6 +584,9 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
 - [docs/architecture.md](docs/architecture.md): the layer's parts.
 - [docs/findings.md](docs/findings.md): measurements behind the choices.
 - [docs/dlss.md](docs/dlss.md): DLSS and Frame Generation.
+- [docs/unified-memory-classes.md](docs/unified-memory-classes.md): copy-back
+  by memory class (opt-in switches that skip copying back what the title does
+  not read).
 - [docs/linux-proton.md](docs/linux-proton.md): building on Linux and first
   runs under Proton (experimental).
 - [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md): the title's ray tracing
@@ -631,8 +600,6 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
 
 A tree of other people's work with a little on top; the history is kept.
 
-- **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)** by
-  trustno1-coder: upstream base for this low-spec fork (modified 2026-11-30 under GPL-3.0-or-later).
 - **[foxhound](https://github.com/readmet3xt-lab/foxhound)** by
   readmet3xt-lab: the base of this fork since 2026-11-26, and through it:
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
@@ -657,5 +624,5 @@ A tree of other people's work with a little on top; the history is kept.
 
 ## License
 
-GPL-3.0-or-later, as VIctory, foxhound, and VIctory-NVIDIA. See [LICENSE](LICENSE); the one file
+GPL-3.0-or-later, as VIctory and foxhound. See [LICENSE](LICENSE); the one file
 that is not covered is named in [docs/asset-policy.md](docs/asset-policy.md).

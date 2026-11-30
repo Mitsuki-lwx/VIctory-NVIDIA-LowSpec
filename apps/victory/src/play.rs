@@ -132,6 +132,27 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SAMPLED_EVICT", "0"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
+    // The set the 2026-11-30 native 1440p route benches ran with (route2,
+    // DLAA, every run recorded and checked frame by frame): 15.7 fps without
+    // it, 17.4-18.4 with it (stack9), dips 12.7-15.7 instead of 8.8-10.
+    ("VICTORY_CARD_ALL", "1"),
+    ("VICTORY_UAV_FOLD", "1"),
+    ("VICTORY_WAIT_SHARE", "1"),
+    ("VICTORY_QUIET_WAITS", "1"),
+    ("VICTORY_COMPILE_MEMORY", "0"),
+    ("VICTORY_TEXTURE_SOFT_MB", "3000"),
+    ("VICTORY_LAZY_COMPARE_MB", "64"),
+    ("VICTORY_LAZY_NARROW", "1"),
+    ("VICTORY_TABLE_SAME", "1"),
+    ("VICTORY_CARD_CPU_FILE", "1"),
+    // Shader writes copied back only in these memory classes (#3838): copy-back
+    // 12.9 -> 10 ms, +1 fps here, confirmed on a 5070 Ti, 5090 and 4080 SUPER.
+    // Not used with hardware ray tracing (DXR lighting swapped every frame).
+    // MIN_BYTES 1024: smaller write-combined results (exposure) still come back.
+    ("VICTORY_UNIFIED_BACK", "wc,coherent,cpu-only,unknown"),
+    ("VICTORY_WC_PIECES", "2"),
+    ("VICTORY_WC_NO_BACK_PC", "1"),
+    ("VICTORY_WC_NO_BACK_MIN_BYTES", "1024"),
 ];
 
 /// Settings a start keeps from its surroundings; every other
@@ -161,6 +182,9 @@ const KEPT: &[&str] = &[
     "VICTORY_MOUSE_INVERT_Y",
     "VICTORY_WHEEL_SENS",
     "VICTORY_WHEEL_SCROLL_INVERT",
+    "VICTORY_MAP_DRAG_SENS",
+    "VICTORY_MAP_DRAG_INVERT",
+    "VICTORY_MENU_MOUSE",
     "VICTORY_VEHICLE_AUTO_CENTER",
     "VICTORY_PROMPTS",
 ];
@@ -175,6 +199,20 @@ const FG_TYPES: [&str; 4] = ["auto", "dlss", "fsr", "fsr4"];
 const NO_DLSS_NOTE: &str = "VICTORY_MENU_NO_DLSS_NOTE";
 /// The default mouse and keyboard bindings, written beside the settings on first use.
 const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
+
+/// Writes the default bindings to `file` if nothing is there, and never over a file that is:
+/// the file is made and opened in one step that fails when it exists (`create_new`), and
+/// that is taken as done. It was "not a file? then write", two steps: a `bindings.ini` the
+/// first could not see (a file the system would not answer for just then, or one made in
+/// between by a second start or by the player) was emptied and written over by the second,
+/// and the keys the player had set were gone.
+fn default_bindings(file: &Path) -> std::io::Result<()> {
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(file) {
+        Ok(mut new) => new.write_all(MNK_BINDINGS.as_bytes()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
 
 const RESOLUTIONS: [&str; 3] = ["1440", "1080to1440", "4k"];
 const DLSS_MODES: [&str; 6] = ["off", "dlaa", "quality", "balanced", "performance", "ultraperformance"];
@@ -299,7 +337,7 @@ fn clear_shaders_in(cache: &Path) -> std::io::Result<u64> {
 
 /// Runs `victory preload` over the title's folder with this start's settings
 /// (the translations depend on them), then lets the start go on, whatever came of it.
-pub(crate) fn preload(exe: &Path) {
+pub(crate) fn preload(exe: &Path, warmup_mark: Option<&Path>) {
     let folder = exe.parent().map(Path::to_path_buf).unwrap_or_default();
     let began = std::time::Instant::now();
     let done = std::env::current_exe().and_then(|program| {
@@ -310,9 +348,23 @@ pub(crate) fn preload(exe: &Path) {
             .env_remove("VICTORY_LOG_FILE")
             .status()
     });
-    let minutes = began.elapsed().as_secs_f64() / 60.0;
+    finish_preload(done, warmup_mark, began.elapsed().as_secs_f64() / 60.0);
+}
+
+fn finish_preload(done: std::io::Result<std::process::ExitStatus>, warmup_mark: Option<&Path>, minutes: f64) {
     match done {
-        Ok(s) if s.success() => println!("Shaders preloaded in {minutes:.1} min. Starting the game."),
+        Ok(s) if s.success() => {
+            if let Some(mark) = warmup_mark {
+                // The marker records a completed preload. Its presence alone matters.
+                let written = mark.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
+                    std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(mark)
+                });
+                if let Err(e) = written {
+                    println!("Could not record the completed preload ({}): {e}", mark.display());
+                }
+            }
+            println!("Shaders preloaded in {minutes:.1} min. Starting the game.");
+        }
         Ok(s) => println!("The preload stopped ({s}) after {minutes:.1} min; what it did is kept. Starting the game."),
         Err(e) => println!("The preload did not start ({e}). Starting the game."),
     }
@@ -1135,7 +1187,8 @@ fn memory_warning(ram: u64, files: &[String]) -> Option<String> {
 fn warmup_mark(home: &Path, program: &Path) -> Option<PathBuf> {
     let bytes = std::fs::read(program).ok()?;
     let hash = blake3::hash(&bytes).to_hex();
-    Some(home.join("warmed").join(&hash.as_str()[..16]))
+    let mark = home.join("warmed").join(&hash.as_str()[..16]);
+    (!mark.is_file()).then_some(mark)
 }
 
 /// Keep paths as environment values when PowerShell starts the launcher again.
@@ -1164,53 +1217,13 @@ fn set_restart(
     settings.insert("VICTORY_MENU_ARGS".to_owned(), restart_args(options));
 }
 
-/// Detects whether this PC has <= 8.5 GiB dedicated GPU VRAM or < 20 GiB system RAM.
-/// Added in VIctory-NVIDIA-LowSpec (2026-11-30, GPL-3.0-or-later).
-fn detect_low_spec_host() -> bool {
-    let low_ram = victory_hle::streamline::ram_and_page_files().is_some_and(|(ram, _)| ram < 20 * (1u64 << 30));
-    let low_vram = victory_shader::emit::host::hardware_adapter().is_some_and(|(_, _, vram)| vram != 0 && vram <= 8_704 * (1u64 << 20));
-    low_ram || low_vram
-}
-
-/// Applies low-VRAM / low-RAM defaults when not overridden by `victory-settings.txt` or `--set`.
-fn apply_low_spec_defaults(o: &mut Play, menu: &[(String, String)], low_spec: bool) {
-    if !low_spec {
-        return;
-    }
-    let has_menu = |k: &str| menu.iter().any(|(n, _)| n == k);
-    if !has_menu("VICTORY_MENU_CONSOLE") && !o.series_s {
-        o.series_s = true;
-        if !has_menu("VICTORY_MENU_DLSS") && o.dlss == "quality" {
-            o.dlss = "performance".to_owned();
-        }
-        if o.framegen_ready {
-            o.framegen_ready = false;
-        }
-    }
-    for (k, v) in [
-        ("VICTORY_TEXTURE_ROOM_PERCENT", "74"),
-        ("VICTORY_POOL_SMALL", "1"),
-        ("VICTORY_SAMPLED_EVICT", "1"),
-        ("VICTORY_SPARE_SCALE", "1"),
-        ("VICTORY_RIPE_BLOCKS", "2"),
-        ("VICTORY_CARD_CPU_HEAP", "1"),
-        ("VICTORY_LIST_LAZY", "1"),
-        ("VICTORY_ALLOCATOR_TRIM_S", "10"),
-    ] {
-        let in_more = o.more.iter().any(|m| m.split_once('=').is_some_and(|(n, _)| n.trim() == k));
-        if !has_menu(k) && !in_more {
-            o.more.push(format!("{k}={v}"));
-        }
-    }
-}
-
 /// What a start needs once its settings are in the environment.
 pub(crate) struct Ready {
     pub(crate) exe: PathBuf,
     pub(crate) series_s: bool,
     /// The first start of this victory.exe: every shader is made before the
     /// game runs (`preload`), since the driver has none of them yet.
-    pub(crate) preload: bool,
+    pub(crate) warmup_mark: Option<PathBuf>,
 }
 
 /// Finds the title, puts the settings into the environment and names the
@@ -1244,13 +1257,6 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
     let menu_file = home.join("victory-settings.txt");
     let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
-    let mut o = o.clone();
-    let low_spec = detect_low_spec_host();
-    if low_spec {
-        println!("Low-spec preset active (<= 8.5 GiB VRAM or < 20 GiB RAM): Series S + memory-safe defaults (F1 / --set still override).");
-    }
-    apply_low_spec_defaults(&mut o, &menu, low_spec);
-    let o = &o;
     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
     let (planned, _) = settings(o, &menu, Some(Path::new(".")));
     let uses_pc_fsr = planned.get("VICTORY_PC_FSR").is_some_and(|v| v == "1");
@@ -1265,9 +1271,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // VICTORY_MNK_BINDINGS already set (--set) names another file.
     if s.get("VICTORY_MNK").is_some_and(|v| v == "1") && !s.contains_key("VICTORY_MNK_BINDINGS") {
         let file = home.join("bindings.ini");
-        if !file.is_file() {
-            let _ = std::fs::write(&file, MNK_BINDINGS);
-        }
+        let _ = default_bindings(&file);
         if file.is_file() {
             println!("mouse/keyboard on: keys and sensitivity in {}", file.display());
             s.insert("VICTORY_MNK_BINDINGS".to_owned(), file.to_string_lossy().into_owned());
@@ -1325,22 +1329,16 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // `--set VICTORY_WARMUP_RESTART=<seconds>`: the warm-up restart instead.
     // Only with DLSS Frame Generation ready or on: its swap chain (Streamline's) is what held
     // a first run at 14 fps (#515, #574); without it a first run plays at full speed.
-    // The mark is written here, not by the layer: its `warmup` only runs when
-    // VICTORY_WARMUP_RESTART is above zero, so with that off nothing would ever write it and
-    // every start would preload again.
-    let mut preload = false;
-    if !s.contains_key("VICTORY_WARMUP_RESTART")
+    let warmup_mark = if !s.contains_key("VICTORY_WARMUP_RESTART")
         && s.get("VICTORY_FRAMEGEN").is_some_and(|v| v == "1")
-        && let Some(mark) = warmup_mark(&home, &program)
-        && !mark.exists()
     {
-        if let Some(dir) = mark.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(&mark, "this victory.exe made every shader on its first start\r\n");
-        println!("First start of this version of victory.exe: every shader is made before the game starts,");
-        println!("once (this takes a while, and a new version's first run otherwise stays at about 14 fps).");
-        preload = true;
+        warmup_mark(&home, &program)
+    } else {
+        None
+    };
+    if warmup_mark.is_some() {
+        println!("First start of this version of victory.exe: preloading shaders before the game starts.");
+        println!("This can take a while and is recorded once it succeeds.");
     }
     // Where the menu saves, and how it starts the title again: with this start's options.
     s.insert("VICTORY_MENU_FILE".to_owned(), menu_file.to_string_lossy().into_owned());
@@ -1374,7 +1372,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         }
     }
     keep_ram();
-    Ok(Ready { exe, series_s, preload })
+    Ok(Ready { exe, series_s, warmup_mark })
 }
 
 /// `VICTORY_KEEP_RAM_GB=<n>` (unset: nothing): a hard minimum of `n` GB for
@@ -1410,6 +1408,29 @@ fn keep_ram() {
         println!("Memory: at least {gb} GB of the game's memory is kept in RAM (VICTORY_KEEP_RAM_GB).");
     } else {
         println!("Memory: Windows refused to keep {gb} GB in RAM (error {error}); running without it.");
+    }
+}
+
+/// What a plain `victory play` puts into the environment, for `shaders`, `warm` and
+/// `preload` run on their own: several of these switches are part of the shader cache
+/// key, so translations and pipelines made without them are not the ones a start looks for.
+/// A variable already set stays as it is, and a start's `--set` is not known here (as a
+/// `preload` that `play` runs gets those through the environment it already has).
+pub(crate) fn apply_defaults() {
+    #[derive(clap::Parser)]
+    struct Plain {
+        #[command(flatten)]
+        play: Play,
+    }
+    use clap::Parser;
+    let Ok(home) = home() else { return };
+    let menu = parse_menu(&std::fs::read_to_string(home.join("victory-settings.txt")).unwrap_or_default());
+    let (s, _) = settings(&Plain::parse_from(["play"]).play, &menu, None);
+    // SAFETY: before anything else is set up: no other thread of ours runs yet.
+    unsafe {
+        for (k, v) in s.iter().filter(|(k, _)| std::env::var_os(k).is_none()) {
+            std::env::set_var(k, v);
+        }
     }
 }
 
@@ -1480,6 +1501,50 @@ mod tests {
         // Again, with nothing left to clear.
         assert_eq!(clear_shaders_in(&cache).unwrap(), 0);
         let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn an_unsuccessful_preload_is_retried_on_the_next_start() {
+        use std::os::windows::process::ExitStatusExt;
+        use std::process::ExitStatus;
+
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("launcher");
+        std::fs::write(&program, b"test launcher").unwrap();
+        let mark = warmup_mark(dir.path(), &program).unwrap();
+        assert!(!mark.exists());
+
+        finish_preload(Err(std::io::ErrorKind::NotFound.into()), Some(&mark), 0.0);
+        assert_eq!(warmup_mark(dir.path(), &program).as_deref(), Some(mark.as_path()));
+
+        finish_preload(Ok(ExitStatus::from_raw(1)), Some(&mark), 0.0);
+        assert_eq!(warmup_mark(dir.path(), &program).as_deref(), Some(mark.as_path()));
+
+        finish_preload(Ok(ExitStatus::from_raw(0)), Some(&mark), 0.0);
+        assert!(mark.is_file());
+        assert!(warmup_mark(dir.path(), &program).is_none());
+    }
+
+    /// The default bindings are written where there is no file, and a file that is there is
+    /// kept as it is, whatever it holds: also an empty one, and a folder of that name.
+    #[test]
+    fn the_default_bindings_are_never_written_over_a_file_that_is_there() {
+        let home = std::env::temp_dir().join(format!("victory-default-bindings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let file = home.join("bindings.ini");
+        default_bindings(&file).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), MNK_BINDINGS);
+        for own in ["Y = E\nSensitivity = 0.3\n", ""] {
+            std::fs::write(&file, own).unwrap();
+            default_bindings(&file).expect("a file already there is not an error");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), own);
+        }
+        // no folder to write in: an error, and nothing made
+        let nowhere = home.join("gone").join("bindings.ini");
+        assert!(default_bindings(&nowhere).is_err());
+        assert!(!nowhere.exists());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     fn options() -> Play {
@@ -1925,7 +1990,17 @@ VICTORY_MENU_S_RES=360
     /// Settings read again after `prepare` clears the others survive it.
     #[test]
     fn paths_and_the_named_card_are_kept() {
-        for k in ["VICTORY_HOME", "VICTORY_ADAPTER", "VICTORY_CACHE_DIR", "VICTORY_DATA_DIR"] {
+        for k in [
+            "VICTORY_HOME",
+            "VICTORY_ADAPTER",
+            "VICTORY_CACHE_DIR",
+            "VICTORY_DATA_DIR",
+            "VICTORY_WHEEL_SCROLL_INVERT",
+            "VICTORY_MAP_DRAG_SENS",
+            "VICTORY_MAP_DRAG_INVERT",
+            "VICTORY_MENU_MOUSE",
+            "VICTORY_VEHICLE_AUTO_CENTER",
+        ] {
             assert!(KEPT.contains(&k), "{k}");
         }
     }
@@ -1971,27 +2046,5 @@ VICTORY_MENU_S_RES=360
         assert_eq!(memory_warning(32 * GB, &files(&[r"C:\pagefile.sys 16384 20480"])), None, "52 GB");
         assert_eq!(memory_warning(64 * GB, &[]), None);
         assert_eq!(memory_warning(16 * GB, &files(&[r"?:\pagefile.sys"])), None);
-    }
-
-    #[test]
-    fn low_spec_defaults_apply_without_overriding_menu_or_cli() {
-        let mut o = options();
-        apply_low_spec_defaults(&mut o, &[], true);
-        assert!(o.series_s);
-        assert_eq!(o.dlss, "performance");
-        assert!(o.more.iter().any(|m| m == "VICTORY_TEXTURE_ROOM_PERCENT=74"));
-        assert!(o.more.iter().any(|m| m == "VICTORY_POOL_SMALL=1"));
-        assert!(o.more.iter().any(|m| m == "VICTORY_SAMPLED_EVICT=1"));
-        assert!(o.more.iter().any(|m| m == "VICTORY_CARD_CPU_HEAP=1"));
-        assert!(o.more.iter().any(|m| m == "VICTORY_LIST_LAZY=1"));
-        assert!(o.more.iter().any(|m| m == "VICTORY_ALLOCATOR_TRIM_S=10"));
-
-        let mut o2 = options();
-        let menu = parse_menu("VICTORY_MENU_CONSOLE=series-x\r\nVICTORY_TEXTURE_ROOM_PERCENT=70\r\n");
-        apply_low_spec_defaults(&mut o2, &menu, true);
-        assert!(!o2.series_s);
-        assert!(!o2.more.iter().any(|m| m.starts_with("VICTORY_TEXTURE_ROOM_PERCENT=")));
-        assert!(o2.more.iter().any(|m| m == "VICTORY_POOL_SMALL=1"));
-        assert!(o2.more.iter().any(|m| m == "VICTORY_CARD_CPU_HEAP=1"));
     }
 }
