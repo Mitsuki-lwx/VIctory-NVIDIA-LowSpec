@@ -173,6 +173,7 @@ static TITLE_SPARE: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
 
 /// Reserves [`TITLE_SPARE`] (address space only); call it first thing.
 pub fn reserve_title_spare() {
+    reserve_low_spare();
     const MEM_TOP_DOWN: u32 = 0x10_0000;
     let mb = std::env::var("VICTORY_TITLE_SPARE_MB")
         .ok()
@@ -211,15 +212,53 @@ pub fn reserve_title_spare() {
     tracing::info!(mb, at = format_args!("{at:p}"), "address space kept for the title (VICTORY_TITLE_SPARE_MB)");
 }
 
-/// Gives [`TITLE_SPARE`] back: whether there was one.
-fn release_title_spare() -> bool {
-    let mut spare = TITLE_SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    if *spare == 0 {
-        return false;
+/// Address space below 4 GiB kept for the title's 32-bit reservations
+/// (`VICTORY_LOW_SPARE_MB`, 512 by default, 0: none), as [`TITLE_SPARE`] is
+/// above. With frame generation on, Streamline, NGX and the driver load and
+/// allocate before the title's first reservations, and on one PC (#4043,
+/// Series S, RTX 4080) they left 81 free runs below 4 GiB, the largest 9 MB:
+/// the title's 185 MB 32-bit reservation was refused and it stopped at its
+/// breakpoint (+0x19f4f58) before its window opened. Taken from the top
+/// (MEM_TOP_DOWN): the title's own walk fills from the bottom. Given back on a
+/// refusal.
+static LOW_SPARE: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+
+/// Reserves [`LOW_SPARE`]; called by [`reserve_title_spare`].
+fn reserve_low_spare() {
+    let mb = std::env::var("VICTORY_LOW_SPARE_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(512);
+    if mb == 0 {
+        return;
     }
-    // SAFETY: our own reservation, nothing in it.
-    let freed = unsafe { VirtualFree(*spare as *mut c_void, 0, MEM_RELEASE) } != 0;
-    *spare = 0;
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: 0x1_0000 as *mut c_void,
+        HighestEndingAddress: u32::MAX as usize as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: a fresh reservation; the parameter points at `requirements`,
+    // which outlives the call.
+    let at = unsafe { VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), mb << 20, MEM_RESERVE | 0x10_0000, PAGE_NOACCESS, &mut parameter, 1) };
+    if at.is_null() {
+        tracing::warn!(mb, error = %std::io::Error::last_os_error(), "no address space below 4 GiB kept for the title (VICTORY_LOW_SPARE_MB)");
+        return;
+    }
+    *LOW_SPARE.lock().unwrap_or_else(|e| e.into_inner()) = at as usize;
+    tracing::info!(mb, at = format_args!("{at:p}"), "address space below 4 GiB kept for the title (VICTORY_LOW_SPARE_MB)");
+}
+
+/// Gives [`TITLE_SPARE`] and [`LOW_SPARE`] back: whether there was one.
+fn release_title_spare() -> bool {
+    let mut freed = false;
+    for spare in [&TITLE_SPARE, &LOW_SPARE] {
+        let mut spare = spare.lock().unwrap_or_else(|e| e.into_inner());
+        if *spare != 0 {
+            // SAFETY: our own reservation, nothing in it.
+            freed |= unsafe { VirtualFree(*spare as *mut c_void, 0, MEM_RELEASE) } != 0;
+            *spare = 0;
+        }
+    }
     freed
 }
 
@@ -1907,9 +1946,16 @@ fn parse_port_mode(raw: Option<&str>) -> Option<bool> {
 }
 
 fn port_on() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| {
-        parse_port_mode(std::env::var("VICTORY_PORT_CONSTANTS").ok().as_deref()).unwrap_or(false)
-    });
+    // Unset, the GPU side turns the port on (except on Ampere cards): it is
+    // asked, so the pages are arranged whenever it will open the heap. Read
+    // with the switch alone, unset was off here and on there, and the heap
+    // was never one stretch ("Scattered", 0 MB in place).
+    // Unset: off, as before (the default of `bool`). Following the GPU side's
+    // default (on) put the title's memory in place, and the card read it over the
+    // bus: 2.6-3.3 fps, 300 ms a frame on the GPU (tb-next2, 2026-11-30), against
+    // 18.5-18.9 with it off.
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| parse_port_mode(std::env::var("VICTORY_PORT_CONSTANTS").ok().as_deref()).unwrap_or_default());
     *ON
 }
 
@@ -1933,7 +1979,28 @@ static ARRANGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// port1-1: "Scattered"). Only fresh slices are exchanged: never mapped,
 /// never written (no commit bit), so every page still reads as zeros and
 /// which slice a number names is not observable by the title.
+/// Diagnostics for renderer port 1: says (the first 32 times) a mapping
+/// call that reaches into a 32-bit graphics reservation of the title.
+fn low_hit_said(how: &str, at: usize, len: usize, detail: std::fmt::Arguments) {
+    if !port_on() {
+        return;
+    }
+    let hit = LOW_RESERVATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(r, rl)| at < r + rl && r < at + len.max(1));
+    if !hit {
+        return;
+    }
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 32 {
+        tracing::info!(how, at = format_args!("{at:#x}"), len, %detail, "renderer port 1: a mapping into the 32-bit heap");
+    }
+}
+
 fn arrange(base: usize, pages: &[usize]) {
+    low_hit_said("XMemMapPhysicalPages", base, pages.len() * PAGE, format_args!("first page {:?}", pages.first()));
     let Some((first, bytes)) = LOW_RESERVATIONS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1945,6 +2012,7 @@ fn arrange(base: usize, pages: &[usize]) {
     };
     let mut table = page_table_mut();
     let Some(section) = pages.first().and_then(|p| table.pages.get(p)).map(|s| s.section.clone()) else {
+        tracing::info!(at = format_args!("{base:#x}"), "renderer port 1: arrange: first page unknown");
         return;
     };
     if section.pages * PAGE < bytes
@@ -2211,6 +2279,7 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
 /// [`alias_as`] with the change of mapping and [`PHYSICAL`] held by the
 /// caller ([`remapping_and_views`] of `[to, to + len)` at least).
 fn alias_held(physical: &mut Physical, to: usize, from: usize, len: usize, runs_in_one: bool, lazy: Option<Soft>) -> bool {
+    low_hit_said("page-mapping copy", to, len, format_args!("from {from:#x}"));
     // Every page of `to` shows what `from` shows there already: nothing to do
     // (`VICTORY_REMAP_SAME`).
     if from != 0
@@ -2660,6 +2729,9 @@ fn missing_source(pages: &[(usize, Option<usize>)], mapped: impl Fn(usize) -> bo
 /// Maps (page number not 0) or unmaps each address; false if a page is not
 /// the title's or the host refuses one.
 fn scatter(wanted: &[(usize, usize)]) -> bool {
+    if let Some(&(to, page)) = wanted.first() {
+        low_hit_said("XMemMapPhysicalPagesScatter (side by side)", to, wanted.len() * PAGE, format_args!("first page {page:#x}, {} pages", wanted.len()));
+    }
     let mut ok = true;
     let mut at = 0;
     while at < wanted.len() {
