@@ -1513,6 +1513,8 @@ struct Hosted {
     /// stand-in or another texture, until [`grow_small`] lets it have the
     /// levels its views ask for.
     small: std::sync::atomic::AtomicU32,
+    /// Set when a GPU copy into a placed twin requires all mip levels (`uncapped_want_level_zero`).
+    uncapped: std::sync::atomic::AtomicBool,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1649,7 +1651,12 @@ pub(crate) fn want_level(this: This, first: u32) {
         r.host.wanted.fetch_min(first, Relaxed);
         return;
     }
-    if host.base == 0 || host.base <= base_level(&r.desc, first) {
+    let cap = if r.host.uncapped.load(Relaxed) || crate::texture::host_wrote(this as usize) {
+        0
+    } else {
+        texture_max_bytes().map_or(0, |most| capped_base(&r.desc, most))
+    };
+    if host.base == 0 || host.base <= base_level(&r.desc, first).max(cap) {
         return;
     }
     // One the host GPU wrote holds what title memory does not: made again
@@ -1712,6 +1719,47 @@ fn small_base(desc: &ResourceDesc, most: u64) -> u32 {
     let layout = &t.planes[0].layout;
     let first = (1..levels).find(|&level| layout.bytes_from(read_from(layout, level)) <= most).unwrap_or(levels - 1);
     base_level(desc, first)
+}
+
+/// Optional proactive per-texture console-layout byte cap (`VICTORY_TEXTURE_MAX_KB`;
+/// 0 or unset: off). Added in VIctory-NVIDIA-LowSpec (2026-12-01, GPL-3.0-or-later)
+/// so 8 GB cards keep every 2D streaming texture resident at 256x256-512x512 instead
+/// of filling VRAM with 2K/4K mips and starving thousands of textures on neutral clay.
+#[cfg(windows)]
+pub(crate) fn texture_max_bytes() -> Option<u64> {
+    static MAX: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let kb = std::env::var("VICTORY_TEXTURE_MAX_KB").ok()?.trim().parse::<u64>().ok()?;
+        (kb > 0).then(|| kb.max(64) << 10)
+    })
+}
+
+/// Like [`small_base`], except textures whose whole console layout already fits in
+/// `most` bytes stay at level 0 (`0`), preserving `<= 256x256` character bakes and icons.
+#[cfg(windows)]
+fn capped_base(desc: &ResourceDesc, most: u64) -> u32 {
+    let levels = u32::from(desc.mip_levels);
+    if levels <= 1 {
+        return 0;
+    }
+    let Some(t) = texture_layout(desc).filter(|t| t.planes.len() == 1) else {
+        return 0;
+    };
+    let layout = &t.planes[0].layout;
+    if layout.bytes_from(0) <= most {
+        return 0;
+    }
+    let first = (1..levels).find(|&level| layout.bytes_from(read_from(layout, level)) <= most).unwrap_or(levels - 1);
+    base_level(desc, first)
+}
+
+/// Marks placed texture `this` uncapped and requests level 0 for a GPU copy (`placed_twins`).
+#[cfg(windows)]
+pub(crate) fn uncapped_want_level_zero(this: This) {
+    if !this.is_null() {
+        resource(this).host.uncapped.store(true, std::sync::atomic::Ordering::Relaxed);
+        want_level(this, 0);
+    }
 }
 
 /// Textures made small for want of room ([`make_small`]), oldest first, for
@@ -2341,6 +2389,12 @@ fn hosted_with(
             // Made small for want of room ([`make_small`]): from that level
             // on (a level the host can have as level 0, as `base` is).
             base = base.max(r.host.small.load(Relaxed));
+            if !r.host.uncapped.load(Relaxed)
+                && !crate::texture::host_wrote(this as usize)
+                && let Some(most) = texture_max_bytes()
+            {
+                base = base.max(capped_base(&r.desc, most));
+            }
         }
         let alias = (!fills(&r.desc)).then(|| (r.data() as usize, footprint(&r.desc).map_or(0, |f| f.size)));
         let created = match texture {
@@ -5182,6 +5236,7 @@ fn hand_out_resource(
             slot_returned: std::sync::atomic::AtomicU64::new(0),
             twin_tried: std::sync::atomic::AtomicBool::new(false),
             small: std::sync::atomic::AtomicU32::new(0),
+            uncapped: std::sync::atomic::AtomicBool::new(false),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -8877,5 +8932,18 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(super::effective_evict_free_in_blocks(budget, 6_000 * MIB, pool_free, true, true), 0);
         assert_eq!(super::effective_evict_free_in_blocks(budget, 5_500 * MIB, 500 * MIB, true, false), 500 * MIB);
         assert_eq!(super::effective_evict_free_in_blocks(budget, used, pool_free, false, false), pool_free);
+    }
+
+    #[test]
+    fn capped_base_keeps_small_textures_whole_and_trims_large_ones() {
+        const BC7: u32 = 98;
+        assert_eq!(capped_base(&texture(256, 256, BC7, 9), 384 << 10), 0);
+        assert_eq!(capped_base(&texture(512, 512, BC7, 10), 512 << 10), 0);
+        let big = texture(2048, 2048, BC7, 12);
+        let base = capped_base(&big, 384 << 10);
+        assert!((2..12).contains(&base), "base {base}");
+        assert_eq!(base, base_level(&big, base));
+        let layout = &texture_layout(&big).expect("a console layout").planes[0].layout;
+        assert!(layout.bytes_from(read_from(layout, base)) <= 384 << 10);
     }
 }

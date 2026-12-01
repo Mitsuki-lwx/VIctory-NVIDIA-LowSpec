@@ -186,8 +186,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         })
         .collect();
     candidates.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
-    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    let jobs = jobs.unwrap_or_else(default_warm_jobs).max(1);
     let naming = Instant::now();
     let names = known::names(&dir, &candidates, jobs);
     let unnamed = names.iter().filter(|n| n.is_none()).count();
@@ -412,8 +411,17 @@ fn fill_library(
     Ok(())
 }
 
+/// Caps default warm/library worker child processes on 16 GB RAM hosts.
+/// Added in VIctory-NVIDIA-LowSpec (2026-12-01, GPL-3.0-or-later).
+fn default_warm_jobs() -> usize {
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let low_ram = victory_hle::streamline::ram_and_page_files().is_some_and(|(ram, _)| ram < 20 * (1u64 << 30));
+    let base = (cores * 2 / 3).max(1);
+    if low_ram { base.min(4) } else { base }
+}
+
 fn library_workers(jobs: Option<usize>, pipelines: usize) -> usize {
-    let requested = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3);
+    let requested = jobs.unwrap_or_else(default_warm_jobs);
     requested.max(1).min(pipelines)
 }
 

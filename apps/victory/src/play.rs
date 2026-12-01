@@ -1235,9 +1235,8 @@ fn detect_low_spec_host() -> bool {
 }
 
 /// Applies low-VRAM / low-RAM defaults when not overridden by `victory-settings.txt` or `--set`.
-/// Forces Series S + DLSS Quality (720p -> 1080p) + memory-safe overrides against
-/// upstream `c71899d9` defaults that exceed 8 GB VRAM / 16 GB RAM (`VICTORY_CARD_ALL=0`,
-/// `VICTORY_COMPILE_MEMORY=1`, `VICTORY_TEXTURE_SOFT_MB=2048`, `VICTORY_TEXTURE_ROOM_PERCENT=80`).
+/// Defaults to Series S + DLSS Performance (540p -> 1080p) + texture mip cap + CPU submission/lock
+/// speedups (with ideas from didgori-1121/VIctory-Lite and crbns/victory-tapin, GPL-3.0-or-later).
 fn apply_low_spec_defaults(o: &mut Play, menu: &[(String, String)], low_spec: bool) {
     if !low_spec {
         return;
@@ -1245,15 +1244,27 @@ fn apply_low_spec_defaults(o: &mut Play, menu: &[(String, String)], low_spec: bo
     let has_menu = |k: &str| menu.iter().any(|(n, _)| n == k);
     if !has_menu("VICTORY_MENU_CONSOLE") && !o.series_s {
         o.series_s = true;
-        if o.framegen_ready {
-            o.framegen_ready = false;
-        }
+    }
+    if !has_menu("VICTORY_MENU_DLSS") && o.dlss == "quality" {
+        o.dlss = "performance".to_owned();
     }
     for (k, v) in [
         ("VICTORY_CARD_ALL", "0"),
-        ("VICTORY_COMPILE_MEMORY", "1"),
-        ("VICTORY_TEXTURE_SOFT_MB", "2048"),
-        ("VICTORY_TEXTURE_ROOM_PERCENT", "80"),
+        ("VICTORY_COMPILE_MEMORY", "0"),
+        ("VICTORY_TEXTURE_MAX_KB", "384"),
+        ("VICTORY_TEXTURE_SOFT_MB", "2560"),
+        ("VICTORY_TEXTURE_ROOM_PERCENT", "90"),
+        ("VICTORY_CARD_ROOM_FOR_TARGETS_MB", "1024"),
+        ("VICTORY_XMEM_USED", "title"),
+        ("VICTORY_WC_BAR", "1"),
+        ("VICTORY_PLACED_READS", "1"),
+        ("VICTORY_FILL_TITLE", "1"),
+        ("VICTORY_FAULT_UNLOCKED", "1"),
+        ("VICTORY_CARD_AWAKE", "0"),
+        ("VICTORY_JOIN_PARTS", "16"),
+        ("VICTORY_JOIN_LISTS", "96"),
+        ("VICTORY_LATE_WAIT_LISTS", "512"),
+        ("VICTORY_WIDE_THREADS", "12"),
         ("VICTORY_SAMPLED_EVICT", "0"),
         ("VICTORY_MAP_ONCE", "1"),
         ("VICTORY_POOL_SMALL", "1"),
@@ -1262,6 +1273,7 @@ fn apply_low_spec_defaults(o: &mut Play, menu: &[(String, String)], low_spec: bo
         ("VICTORY_CARD_CPU_HEAP", "1"),
         ("VICTORY_LIST_LAZY", "1"),
         ("VICTORY_ALLOCATOR_TRIM_S", "10"),
+        ("VICTORY_TITLE_SLOW_SPREAD", "1"),
     ] {
         let in_more = o.more.iter().any(|m| m.split_once('=').is_some_and(|(n, _)| n.trim() == k));
         if !has_menu(k) && !in_more {
@@ -1304,7 +1316,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let mut o = o.clone();
     let low_spec = detect_low_spec_host();
     if low_spec {
-        println!("Low-spec preset active (<= 8.5 GiB VRAM or < 20 GiB RAM): Series S + DLSS Quality + memory-safe defaults (F1 / --set still override).");
+        println!("Low-spec preset active (<= 8.5 GiB VRAM or < 20 GiB RAM): Series S + DLSS Performance + texture mip cap + CPU speedups (F1 / --set still override).");
     }
     apply_low_spec_defaults(&mut o, &menu, low_spec);
     let o = &o;
@@ -1380,8 +1392,10 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // `--set VICTORY_WARMUP_RESTART=<seconds>`: the warm-up restart instead.
     // Only with DLSS Frame Generation ready or on: its swap chain (Streamline's) is what held
     // a first run at 14 fps (#515, #574); without it a first run plays at full speed.
+    let has_warm_cache = home.join("cache").join("pipelines").join("early-pipelines.txt").is_file();
     let warmup_mark = if !s.contains_key("VICTORY_WARMUP_RESTART")
         && s.get("VICTORY_FRAMEGEN").is_some_and(|v| v == "1")
+        && !(low_spec && has_warm_cache)
     {
         warmup_mark(&home, &program)
     } else {
@@ -2104,11 +2118,15 @@ VICTORY_MENU_S_RES=360
         let mut o = options();
         apply_low_spec_defaults(&mut o, &[], true);
         assert!(o.series_s);
-        assert_eq!(o.dlss, "quality");
+        assert_eq!(o.dlss, "performance");
         assert!(o.more.iter().any(|m| m == "VICTORY_CARD_ALL=0"));
-        assert!(o.more.iter().any(|m| m == "VICTORY_COMPILE_MEMORY=1"));
-        assert!(o.more.iter().any(|m| m == "VICTORY_TEXTURE_SOFT_MB=2048"));
-        assert!(o.more.iter().any(|m| m == "VICTORY_TEXTURE_ROOM_PERCENT=80"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_COMPILE_MEMORY=0"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_TEXTURE_MAX_KB=384"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_TEXTURE_SOFT_MB=2560"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_TEXTURE_ROOM_PERCENT=90"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_XMEM_USED=title"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_WC_BAR=1"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_PLACED_READS=1"));
         assert!(o.more.iter().any(|m| m == "VICTORY_SAMPLED_EVICT=0"));
         assert!(o.more.iter().any(|m| m == "VICTORY_MAP_ONCE=1"));
         assert!(o.more.iter().any(|m| m == "VICTORY_CARD_CPU_HEAP=1"));
@@ -2116,9 +2134,10 @@ VICTORY_MENU_S_RES=360
         assert!(o.more.iter().any(|m| m == "VICTORY_ALLOCATOR_TRIM_S=10"));
 
         let mut o2 = options();
-        let menu = parse_menu("VICTORY_MENU_CONSOLE=series-x\r\nVICTORY_TEXTURE_ROOM_PERCENT=70\r\n");
+        let menu = parse_menu("VICTORY_MENU_CONSOLE=series-x\r\nVICTORY_MENU_DLSS=quality\r\nVICTORY_TEXTURE_ROOM_PERCENT=70\r\n");
         apply_low_spec_defaults(&mut o2, &menu, true);
         assert!(!o2.series_s);
+        assert_eq!(o2.dlss, "quality");
         assert!(!o2.more.iter().any(|m| m.starts_with("VICTORY_TEXTURE_ROOM_PERCENT=")));
         assert!(o2.more.iter().any(|m| m == "VICTORY_CARD_ALL=0"));
         assert!(o2.more.iter().any(|m| m == "VICTORY_CARD_CPU_HEAP=1"));

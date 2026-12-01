@@ -26,6 +26,8 @@ jobs:
           cargo test --locked -p victory-gpu --lib shadow::lowspec_shadow_tests::
           cargo test --locked -p victory-gpu --lib list::tests::lowspec_list_pool
           cargo test --locked -p victory-gpu --lib host::batch::allocator_trim_period
+          cargo test --locked -p victory-gpu --lib resource::tests::capped_base
+          cargo test --locked -p victory-hle --lib modules::xmem::tests::title_own_use
       - name: Build MSVC release binary
         run: cargo build --release --locked -p victory
       - name: Upload workflow artifact
@@ -40,9 +42,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          $tag = "v0.3.0-lowspec"
+          $tag = "v0.4.0-lowspec"
           if (gh release view $tag 2>$null) {
             gh release upload $tag target/release/victory.exe Play-LowSpec-8GB.cmd --clobber
           } else {
-            gh release create $tag target/release/victory.exe Play-LowSpec-8GB.cmd --title "VIctory-NVIDIA-LowSpec v0.3.0 (8 GB VRAM + 16 GB RAM)" --notes "Synced upstream c71899d9 visual/FPS fixes (lightAtlas local waves, shadow/BRDF/neutral-texture fixes, unified slot eviction, range memo, memory-class copy-back) paired with 8 GB VRAM + 16 GB RAM L0 guards and Series S DLSS Quality defaults. Licensed under GPL-3.0-or-later; full source code in this repository."
+            gh release create $tag target/release/victory.exe Play-LowSpec-8GB.cmd --title "VIctory-NVIDIA-LowSpec v0.4.0 (High-FPS + Texture Mip Cap + DLSS FG 2x)" --notes "High-FPS + guaranteed texture rendering preset for 8 GB VRAM + 16 GB RAM + hybrid Intel i9 laptops: VICTORY_TEXTURE_MAX_KB=384 (all textures resident on 8 GB cards without starving on neutral clay), VICTORY_XMEM_USED=title (credited to crbns/victory-tapin), CPU submission/lock speedups (VICTORY_WC_BAR=1, VICTORY_PLACED_READS=1, VICTORY_FILL_TITLE=1, VICTORY_FAULT_UNLOCKED=1, VICTORY_JOIN_PARTS=16, VICTORY_JOIN_LISTS=96, VICTORY_LATE_WAIT_LISTS=512, VICTORY_CARD_AWAKE=0, VICTORY_TITLE_SLOW_SPREAD=1, credited to didgori-1121/VIctory-Lite and trustno1-coder/VIctory-NVIDIA), and Series S 540p DLSS Performance + RTX 40 DLSS 3 FrameGen 2X. Licensed under GPL-3.0-or-later; full source code in this repository."
           }

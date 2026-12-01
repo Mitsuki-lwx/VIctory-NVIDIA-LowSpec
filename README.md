@@ -2,7 +2,15 @@
 
 > **Low-spec edition** of [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA),
 > licensed under **GNU GPL v3.0 or later** ([LICENSE](LICENSE)). Modified on 2026-12-01 specifically
-> for **8 GB VRAM NVIDIA RTX GPUs (e.g. RTX 4060 Laptop)** paired with **16 GB system RAM**.
+> for **8 GB VRAM NVIDIA RTX GPUs (e.g. RTX 4060 Laptop)** paired with **16 GB system RAM** and hybrid Intel Core i9 CPUs.
+>
+> ### `v0.4.0-lowspec` (2026-12-01) — High-FPS + Guaranteed Texture Mip Cap + DLSS 3 FrameGen 2X
+> - **Proactive Texture Mip Cap (`VICTORY_TEXTURE_MAX_KB=384`)** (`crates/victory-gpu/src/resource.rs`, `list.rs`):
+>   caps large >384 KiB 2D streaming textures to their 256x256–512x512 base levels while keeping `<= 256x256` face bakes, UI/1-mip textures, and GPU-copied textures uncapped (`uncapped_want_level_zero`). Saves ~1 GB+ of 8 GB VRAM so textures render with real surfaces instead of waiting on neutral clay.
+> - **Accurate Title Memory Accounting (`VICTORY_XMEM_USED=title`)** (`crates/victory-hle/src/modules/xmem.rs`, ported from `crbns/victory-tapin` commit `5244fd49`, GPL-3.0-or-later):
+>   reports the title's own physical pages and committed virtual allocations instead of VIctory's full process commit so the title's streamer does not artificially throttle itself.
+> - **Low-Spec CPU Submission, Render Target & FrameGen Tuning** (`apps/victory/src/play.rs`, `warm.rs`, `Play-LowSpec-8GB.cmd`, inspired by `didgori-1121/VIctory-Lite` and `crbns/victory-tapin`, GPL-3.0-or-later):
+>   defaults to **Series S 540p (`DLSS Performance`) + RTX 40 DLSS Frame Generation 2X (`VICTORY_MOVIE_GATE=0`)**, `VICTORY_WC_BAR=1`, `VICTORY_PLACED_READS=1`, `VICTORY_FILL_TITLE=1`, `VICTORY_FAULT_UNLOCKED=1`, `VICTORY_CARD_AWAKE=0`, `VICTORY_JOIN_PARTS=16`, `VICTORY_JOIN_LISTS=96`, `VICTORY_LATE_WAIT_LISTS=512`, `VICTORY_WIDE_THREADS=12`, `VICTORY_TITLE_SLOW_SPREAD=1`, `VICTORY_CARD_ROOM_FOR_TARGETS_MB=1024`, `VICTORY_COMPILE_MEMORY=0`, `VICTORY_TEXTURE_SOFT_MB=2560`, `VICTORY_TEXTURE_ROOM_PERCENT=90`, and caps `warm` child processes on `< 20 GiB` RAM hosts (`min(4)`), plus skipping redundant full `preload` when `early-pipelines.txt` already exists. Paired locally with RAGE `settings.xml` LOD/RT/shadow reductions.
 >
 > ### `v0.3.0-lowspec` (2026-12-01) — Sync Upstream `c71899d9` Visual/FPS Fixes + Low-Spec Memory Guards
 > - **Synced Upstream Visual & GPU Fixes (`trustno1-coder/VIctory-NVIDIA@c71899d9`)**:
@@ -13,10 +21,6 @@
 >   starvation deadlocks), PR `#3818` (`VICTORY_RANGE_MEMO=1`), PR `#3838` (`VICTORY_UNIFIED_BACK`),
 >   PR `#3850` (`VICTORY_MAP_ONCE=1`), PR `#3824` (`VICTORY_CARD_CPU_FILE=1`), and PR `#3416`
 >   (hybrid CPU worker scheduling).
-> - **Safe Low-Spec Overrides Against `c71899d9` High-VRAM Defaults** (`apps/victory/src/play.rs`, `Play-LowSpec-8GB.cmd`):
->   forces `VICTORY_CARD_ALL=0`, `VICTORY_COMPILE_MEMORY=1`, `VICTORY_TEXTURE_SOFT_MB=2048`,
->   `VICTORY_TEXTURE_ROOM_PERCENT=80`, `VICTORY_SAMPLED_EVICT=0`, `VICTORY_MAP_ONCE=1`,
->   `Series S + DLSS Quality (720p -> 1080p)`, while preserving F1 menu and `--set` overrides.
 > - **L0 Shared-Memory & Low-VRAM Runtime Guards** (`residency.rs`, `shadow.rs`, `resource.rs`, `list.rs`, `pool.rs`, `procmem.rs`, `host.rs`, `host/send.rs`):
 >   DXGI shared GPU pressure/critical gates, BAR routing protection on `< 10 GiB` VRAM,
 >   `1024 MiB` BAR window cap, pageable CPU mirror fallback (`VICTORY_CARD_CPU_HEAP=1`),

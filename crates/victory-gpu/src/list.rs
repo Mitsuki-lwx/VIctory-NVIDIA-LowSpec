@@ -1650,7 +1650,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                     continue;
                 }
                 if !crate::texture::host_wrote(twin as usize) {
-                    crate::resource::want_level(twin, 0);
+                    crate::resource::uncapped_want_level_zero(twin);
                 }
                 let Some(other) = crate::resource::host_resource(twin) else { continue };
                 // A whole copy only between host textures laid out alike: a
@@ -1930,7 +1930,7 @@ extern "system" fn copy_texture_region(
             // All of its levels, as the destination has (a copy made of the
             // levels views showed would take the copy's levels at other indices).
             if !crate::texture::host_wrote(twin as usize) {
-                crate::resource::want_level(twin, 0);
+                crate::resource::uncapped_want_level_zero(twin);
             }
             // The twin's host copy may begin at a later level than the
             // title's (held levels; `want_level` keeps one the host already

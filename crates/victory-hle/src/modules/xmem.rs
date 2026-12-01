@@ -59,6 +59,21 @@ pub(crate) fn on_wine() -> bool {
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 
+/// The title's own physical pages and committed virtual bytes for `VICTORY_XMEM_USED=title`
+/// (ported from crbns/victory-tapin 5244fd49, GPL-3.0-or-later, 2026-12-01).
+static TITLE_PAGES: AtomicUsize = AtomicUsize::new(0);
+static TITLE_COMMITTED: AtomicUsize = AtomicUsize::new(0);
+
+fn used_is_title() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("VICTORY_XMEM_USED").is_ok_and(|v| v.trim() == "title"));
+    *ON
+}
+
+fn title_own_use(pages: usize, committed: usize, process: usize) -> usize {
+    pages.saturating_mul(PAGE).saturating_add(committed).min(process)
+}
+
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
 /// privilege.
@@ -537,6 +552,9 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+    }
+    if !at.is_null() && kind & MEM_COMMIT != 0 {
+        TITLE_COMMITTED.fetch_add(size, Ordering::Relaxed);
     }
     // For hosts that cannot be asked whether memory is a placeholder (Wine).
     if !at.is_null() && kind & MEM_RESERVE_PLACEHOLDER != 0 {
@@ -1464,6 +1482,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(first + index * FRAMES) };
     }
+    TITLE_PAGES.fetch_add(n, Ordering::Relaxed);
     1
 }
 
@@ -1483,6 +1502,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
     drop(table);
+    let _ = TITLE_PAGES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some(cur.saturating_sub(gone.len())));
     if trace_sections() {
         let mut by_section = BTreeMap::new();
         for slice in &gone {
@@ -3806,7 +3826,16 @@ fn title_memory() -> (usize, usize) {
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
     let limit = gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed);
-    (limit, counters.PagefileUsage)
+    let used = if used_is_title() {
+        title_own_use(
+            TITLE_PAGES.load(Ordering::Relaxed),
+            TITLE_COMMITTED.load(Ordering::Relaxed),
+            counters.PagefileUsage,
+        )
+    } else {
+        counters.PagefileUsage
+    };
+    (limit, used)
 }
 
 /// `GlobalMemoryStatusEx`, with the physical memory the title's: its limit
@@ -4600,6 +4629,12 @@ mod tests {
         // More committed than the limit: nothing available, fully loaded.
         title_memory_status(&mut s, 10 << 30, 27 << 30);
         assert_eq!((s.ullAvailPhys, s.dwMemoryLoad), (0, 100));
+    }
+
+    #[test]
+    fn title_own_use_is_bounded_by_process_commit() {
+        assert_eq!(title_own_use(100, 128 << 20, 16 << 30), 100 * PAGE + (128 << 20));
+        assert_eq!(title_own_use(1_000_000, 8 << 30, 4 << 30), 4 << 30);
     }
 
     #[test]
