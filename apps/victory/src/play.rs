@@ -1366,8 +1366,8 @@ fn detect_low_spec_host() -> bool {
 }
 
 /// Applies low-VRAM / low-RAM defaults when not overridden by `victory-settings.txt` or `--set`.
-/// Defaults to Series S 720p Quality + texture mip cap + VRAM headroom + CPU submission/lock
-/// speedups (with ideas from didgori-1121/VIctory-Lite and crbns/victory-tapin, GPL-3.0-or-later).
+/// Defaults to Series S 720p Quality + `foxhound` v0.8.3 queue/stream/window optimizations
+/// + `VIctory-8GB` 8 GB VRAM tuning + CPU submission/lock speedups (GPL-3.0-or-later).
 fn apply_low_spec_defaults(o: &mut Play, menu: &[(String, String)], low_spec: bool) {
     if !low_spec {
         return;
@@ -1377,14 +1377,32 @@ fn apply_low_spec_defaults(o: &mut Play, menu: &[(String, String)], low_spec: bo
         o.series_s = true;
     }
     for (k, v) in [
+        ("VICTORY_QUEUE_SNAPSHOT", "1"),
+        ("VICTORY_STREAM_BOUND", "1"),
+        ("VICTORY_LOOSE_READ", "1"),
+        ("VICTORY_WINDOW_KB", "512"),
+        ("VICTORY_WINDOW_TAILS", "1"),
+        ("VICTORY_WINDOW_GROW", "0"),
+        ("VICTORY_KEEP_SHOWN", "2"),
+        ("VICTORY_TEXTURE_STAGE_MS", "16"),
+        ("VICTORY_TEXTURE_POOL", "0"),
+        ("VICTORY_CARD_WINDOWS_MB", "1024"),
+        ("VICTORY_CARD_WINDOWS_PERCENT", "90"),
+        ("VICTORY_TEXTURE_BUDGET_MB", "2100"),
+        ("VICTORY_TEXTURE_ROOM_PERCENT", "90"),
+        ("VICTORY_TEXTURE_KEEP_FREE_MB", "512"),
+        ("VICTORY_CARD_ROOM_FOR_TARGETS_MB", "512"),
+        ("VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS", "8000"),
+        ("VICTORY_SLOT_EVICT_ASIDE", "1"),
+        ("VICTORY_SLOT_EVICT_PERCENT", "96"),
+        ("VICTORY_SLOT_EVICT_LOW_PERCENT", "92"),
+        ("VICTORY_SLOT_EVICT_MB", "64"),
+        ("VICTORY_TEXSPK_PASS_MS", "32"),
+        ("VICTORY_ROOM_REAL", "0"),
         ("VICTORY_CARD_ALL", "0"),
         ("VICTORY_COMPILE_MEMORY", "0"),
         ("VICTORY_TEXTURE_MAX_KB", "384"),
         ("VICTORY_TEXTURE_SOFT_MB", "2560"),
-        ("VICTORY_TEXTURE_ROOM_PERCENT", "80"),
-        ("VICTORY_TEXTURE_KEEP_FREE_MB", "512"),
-        ("VICTORY_CARD_ROOM_FOR_TARGETS_MB", "1024"),
-        ("VICTORY_SLOT_EVICT_ASIDE", "1"),
         ("VICTORY_XMEM_USED", "title"),
         ("VICTORY_WC_BAR", "0"),
         ("VICTORY_PLACED_READS", "1"),
@@ -2337,7 +2355,17 @@ VICTORY_MENU_S_RES=360
         assert!(o.more.iter().any(|m| m == "VICTORY_COMPILE_MEMORY=0"));
         assert!(o.more.iter().any(|m| m == "VICTORY_TEXTURE_MAX_KB=384"));
         assert!(o.more.iter().any(|m| m == "VICTORY_TEXTURE_SOFT_MB=2560"));
-        assert!(o.more.iter().any(|m| m == "VICTORY_TEXTURE_ROOM_PERCENT=80"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_QUEUE_SNAPSHOT=1"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_STREAM_BOUND=1"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_LOOSE_READ=1"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_WINDOW_KB=512"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_WINDOW_TAILS=1"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_WINDOW_GROW=0"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_KEEP_SHOWN=2"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_TEXTURE_STAGE_MS=16"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_TEXTURE_POOL=0"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_CARD_WINDOWS_MB=1024"));
+        assert!(o.more.iter().any(|m| m == "VICTORY_TEXTURE_ROOM_PERCENT=90"));
         assert!(o.more.iter().any(|m| m == "VICTORY_TEXTURE_KEEP_FREE_MB=512"));
         assert!(o.more.iter().any(|m| m == "VICTORY_SLOT_EVICT_ASIDE=1"));
         assert!(o.more.iter().any(|m| m == "VICTORY_XMEM_USED=title"));

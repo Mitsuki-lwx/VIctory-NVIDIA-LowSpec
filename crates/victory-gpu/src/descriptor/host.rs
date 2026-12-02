@@ -2073,52 +2073,40 @@ impl TextureQueue {
         &self,
         frame: u64,
         due: &mut Due,
-        mut sampled_wake: impl FnMut(u32) -> bool,
+        sampled_wake: impl FnMut(u32) -> bool,
     ) -> [u64; 6] {
         if let Some(buckets) = &self.due_buckets {
             return buckets.collect_due_and_census(frame, &self.checked, &self.held, due, sampled_wake);
         }
-        let mut c = [self.entries.len() as u64, 0, 0, 0, 0, 0];
-        for e in &self.entries {
-            let mapped = e.flags & FLAG_MAPPED != 0;
-            let again = e.flags & FLAG_CHECKED != 0;
-            if mapped {
-                c[3] += 1;
-            } else if again {
-                c[5] += 1;
-            } else if e.looks > 0 {
-                c[2] += 1;
-            }
-            let wake = e.due > frame
-                && self.held.get(&e.index) == Some(&e.write)
-                && sampled_wake(e.index);
-            if e.due <= frame || wake {
-                c[1] += 1;
-                if !again {
-                    c[4] = c[4].max(frame.saturating_sub(e.written));
-                }
-                if e.looks > 0 || mapped || e.flags & FLAG_SOON != 0 {
-                    // (Only these can wait for a look again: `recheck`
-                    // leaves a look, `partly` some bytes mapped; and slots
-                    // given up as streamed out go first when they come back.)
-                    let checked_pos = if again {
-                        if let Some(&checked) = self.checked.get(&e.index) {
-                            let pos = due.checked.len() as u32;
-                            due.checked.push(checked);
-                            pos
-                        } else {
-                            NO_CHECKED
-                        }
-                    } else {
-                        NO_CHECKED
-                    };
-                    due.again.push((e.index, e.write, checked_pos));
-                } else {
-                    due.fresh.push((e.index, e.write));
-                }
-            }
+        scan_due(
+            &self.entries,
+            &self.held,
+            frame,
+            due,
+            sampled_wake,
+            |index| self.checked.get(&index).copied(),
+            None,
+        )
+    }
+
+    fn uses_buckets(&self) -> bool {
+        self.due_buckets.is_some()
+    }
+
+    /// The queue's entries and held writes copied into scratch buffers for a lock-free scan (`queue_snapshot`).
+    fn copy_entries_and_held(&self, entries: &mut Vec<Entry>, held: &mut FastMap<u32, u64>) {
+        entries.clear();
+        entries.extend_from_slice(&self.entries);
+        if self.held.is_empty() {
+            held.clear();
+        } else {
+            held.clone_from(&self.held);
         }
-        c
+    }
+
+    /// The [`Checked`] record of slot `index`, if it has one.
+    fn checked_record(&self, index: u32) -> Option<Checked> {
+        self.checked.get(&index).copied()
     }
 
     #[cfg(test)]
@@ -3691,7 +3679,42 @@ impl HostHeap {
         }
         let hints = self.due_hints.each_ref().map(|h| h.load(Ordering::Relaxed));
         let mut due = Due::with_capacity(hints[0], hints[1], hints[2]);
-        let census = {
+        let census = if queue_snapshot() {
+            thread_local! {
+                static SNAPSHOT: std::cell::RefCell<(Vec<Entry>, FastMap<u32, u64>)> =
+                    std::cell::RefCell::new((Vec::new(), FastMap::default()));
+            }
+            SNAPSHOT.with_borrow_mut(|(entries, held)| {
+                let mut bucket_census = None;
+                {
+                    let textures = self.queue(super::queue_site::DUE);
+                    if textures.uses_buckets() {
+                        bucket_census = Some(textures.collect_due_and_census(frame, &mut due));
+                    } else {
+                        textures.copy_entries_and_held(entries, held);
+                    }
+                }
+                if let Some(census) = bucket_census {
+                    census
+                } else {
+                    let mut wanted: Vec<(u32, u32)> = Vec::new();
+                    let census = scan_due(
+                        entries,
+                        held,
+                        frame,
+                        &mut due,
+                        |index| crate::sampled::sampled_lately(index, 30) == Some(true),
+                        |_| None,
+                        Some(&mut wanted),
+                    );
+                    if !wanted.is_empty() {
+                        let textures = self.queue(super::queue_site::DUE);
+                        fill_checked(&mut due, &wanted, |index| textures.checked_record(index));
+                    }
+                    census
+                }
+            })
+        } else {
             let textures = self.queue(super::queue_site::DUE);
             textures.collect_due_and_census(frame, &mut due)
         };
@@ -12167,4 +12190,112 @@ mod view_limit_tests {
 thread_local! {
     /// Whether this thread is in [`HostHeap::mirror_for_pass`].
     static FOR_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the texture pass scans a copy of the queue's entries without holding its lock
+/// (`VICTORY_QUEUE_SNAPSHOT=1`; off by default; ported from `readmet3xt-lab/foxhound`
+/// `e10d6b45`, GPL-3.0-or-later).
+fn queue_snapshot() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_SNAPSHOT").is_some_and(|v| v == "1"))
+}
+
+/// Fills deferred [`Checked`] records in scan order after dropping/re-acquiring the queue lock.
+fn fill_checked(due: &mut Due, wanted: &[(u32, u32)], mut checked: impl FnMut(u32) -> Option<Checked>) {
+    for &(pos, index) in wanted {
+        if let Some(record) = checked(index) {
+            due.again[pos as usize].2 = due.checked.len() as u32;
+            due.checked.push(record);
+        }
+    }
+}
+
+/// Scans `entries` for slots due at `frame` and updates `due` and census counts.
+fn scan_due(
+    entries: &[Entry],
+    held: &FastMap<u32, u64>,
+    frame: u64,
+    due: &mut Due,
+    mut sampled_wake: impl FnMut(u32) -> bool,
+    mut checked: impl FnMut(u32) -> Option<Checked>,
+    mut defer: Option<&mut Vec<(u32, u32)>>,
+) -> [u64; 6] {
+    let mut c = [entries.len() as u64, 0, 0, 0, 0, 0];
+    for e in entries {
+        let mapped = e.flags & FLAG_MAPPED != 0;
+        let again = e.flags & FLAG_CHECKED != 0;
+        if mapped {
+            c[3] += 1;
+        } else if again {
+            c[5] += 1;
+        } else if e.looks > 0 {
+            c[2] += 1;
+        }
+        let wake = e.due > frame && held.get(&e.index) == Some(&e.write) && sampled_wake(e.index);
+        if e.due <= frame || wake {
+            c[1] += 1;
+            if !again {
+                c[4] = c[4].max(frame.saturating_sub(e.written));
+            }
+            if e.looks > 0 || mapped || e.flags & FLAG_SOON != 0 {
+                let checked_pos = if again && let Some(defer) = defer.as_deref_mut() {
+                    defer.push((due.again.len() as u32, e.index));
+                    NO_CHECKED
+                } else if again {
+                    if let Some(record) = checked(e.index) {
+                        let pos = due.checked.len() as u32;
+                        due.checked.push(record);
+                        pos
+                    } else {
+                        NO_CHECKED
+                    }
+                } else {
+                    NO_CHECKED
+                };
+                due.again.push((e.index, e.write, checked_pos));
+            } else {
+                due.fresh.push((e.index, e.write));
+            }
+        }
+    }
+    c
+}
+
+#[cfg(test)]
+mod queue_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn the_scan_of_a_copy_gives_what_the_scan_under_the_lock_gives() {
+        let mut q = TextureQueue::with_marks(std::sync::Arc::new(QueueMarks::new(32)));
+        q.written(1, 5, 10, false);
+        q.written(2, 2, 10, false);
+        let w2 = q.entry(2).unwrap().write;
+        q.recheck(2, w2, 8, (0x1000, 4096), 0xaaaa_bbbb, 1, 1);
+        q.written(3, 3, 10, false);
+        let w3 = q.entry(3).unwrap().write;
+        q.recheck(3, w3, 8, (0x2000, 4096), 0xcccc_dddd, 1, 1);
+        q.written(4, 15, 25, false);
+        let w4 = q.entry(4).unwrap().write;
+        q.hold(4, w4, 100);
+        q.written(5, 16, 25, false);
+        let w5 = q.entry(5).unwrap().write;
+        q.hold(5, w5, 100);
+
+        let wake = |slot: u32| slot == 4;
+        let (mut d_locked, mut d_snap) = (Due::default(), Due::default());
+        let c_locked = q.collect_due_and_census_with(12, &mut d_locked, wake);
+
+        let mut entries = Vec::new();
+        let mut held = FastMap::default();
+        q.copy_entries_and_held(&mut entries, &mut held);
+        let mut wanted = Vec::new();
+        let c_snap = scan_due(&entries, &held, 12, &mut d_snap, wake, |_| None, Some(&mut wanted));
+        fill_checked(&mut d_snap, &wanted, |idx| q.checked_record(idx));
+
+        assert_eq!(c_snap, c_locked);
+        assert_eq!(d_snap.fresh, d_locked.fresh);
+        assert_eq!(d_snap.again, d_locked.again);
+        assert_eq!(d_snap.checked.len(), d_locked.checked.len());
+    }
 }

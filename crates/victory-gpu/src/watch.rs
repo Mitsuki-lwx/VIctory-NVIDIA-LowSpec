@@ -4330,6 +4330,10 @@ pub fn title_memory_freed(at: usize, len: usize) {
         0
     };
     crate::shadow::write_combined_freed(at, len);
+    if crate::shadow::stream_bound() {
+        let n = if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) };
+        crate::texture::live_freed(at, n);
+    }
     crate::shadow::protection_freed(at, len);
     crate::shadow::gpu_readonly_freed(at, ro_len);
     // What is in place there (`crate::inplace`) is let go as well: the

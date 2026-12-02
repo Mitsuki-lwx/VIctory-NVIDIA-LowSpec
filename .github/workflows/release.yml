@@ -27,6 +27,9 @@ jobs:
           cargo test --locked -p victory-gpu --lib list::tests::lowspec_list_pool
           cargo test --locked -p victory-gpu --lib host::batch::allocator_trim_period
           cargo test --locked -p victory-gpu --lib resource::tests::capped_base
+          cargo test --locked -p victory-gpu --lib descriptor::host::queue_snapshot_tests::
+          cargo test --locked -p victory-gpu --lib shadow::stream_tests::
+          cargo test --locked -p victory-gpu --lib texture::live_tests::
           cargo test --locked -p victory-hle --lib modules::xmem::tests::title_own_use
       - name: Build MSVC release binary
         env:
@@ -44,9 +47,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          $tag = "v0.5.0-lowspec"
+          $tag = "v0.6.0-lowspec"
           if (gh release view $tag 2>$null) {
             gh release upload $tag target/release/victory.exe Play-LowSpec-8GB.cmd --clobber
           } else {
-            gh release create $tag target/release/victory.exe Play-LowSpec-8GB.cmd --title "VIctory-NVIDIA-LowSpec v0.5.0 (720p Quality + 8GB VRAM Headroom + x86-64-v3)" --notes "Synced upstream trustno1-coder/VIctory-NVIDIA@5fabb46e (VICTORY_TEXTURE_KEEP_FREE_MB=512, VICTORY_SLOT_EVICT_ASIDE=1, PR #3994 send-spare management, face/hair spike fix, known-pipelines preservation, anti-aliased F1/F3 UI), paired with Series S 720p Quality + DLSS 3 FrameGen 2X, VICTORY_TEXTURE_ROOM_PERCENT=80 (prevents code=39 out-of-VRAM), VICTORY_WC_BAR=0, VICTORY_TEXTURE_MAX_KB=384, VICTORY_XMEM_USED=title (credited to crbns/victory-tapin), and MSVC x86-64-v3 (AVX2/BMI2/FMA) codegen. Licensed under GPL-3.0-or-later; full source code in this repository."
+            gh release create $tag target/release/victory.exe Play-LowSpec-8GB.cmd --title "VIctory-NVIDIA-LowSpec v0.6.0 (foxhound Queue Snapshot + Stream Bound + 8GB/720p Tuning)" --notes "Ports readmet3xt-lab/foxhound v0.8.3 VICTORY_QUEUE_SNAPSHOT=1 (e10d6b45, lock-free texture queue scan), VICTORY_STREAM_BOUND=1 (0aab0c58 + ee4c7142 from VIctory-SandBar e4142045, bounding vertex streams to the next live texture), and VICTORY_LOOSE_READ=1 (c9d1c418 from VIctory-SandBar d0132b24, read-locked loose window lookup), combined with Series S 720p Quality, VICTORY_TEXTURE_POOL=0 + VICTORY_CARD_WINDOWS_MB=1024 + VICTORY_TEXTURE_BUDGET_MB=2100 (warpGTAIV/VIctory-8GB), VICTORY_KEEP_SHOWN=2, VICTORY_TEXTURE_STAGE_MS=16, VICTORY_XMEM_USED=title (crbns/victory-tapin), and MSVC x86-64-v3 codegen. Licensed under GPL-3.0-or-later."
           }

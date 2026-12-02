@@ -1139,8 +1139,68 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
         .is_some_and(|set| set.contains(&resource))
 }
 
+/// The title's textures in use (a staging made, not yet released), indexed by where
+/// their memory starts: `(start, resource)`, and each resource's start. Kept only with
+/// `VICTORY_STREAM_BOUND` (`crate::shadow::stream_bound`). Ported from
+/// `readmet3xt-lab/foxhound@0aab0c58` (from `VIctory-SandBar@e4142045`), GPL-3.0-or-later.
+#[allow(clippy::type_complexity)]
+static LIVE: std::sync::RwLock<(std::collections::BTreeSet<(usize, usize)>, Option<HashMap<usize, usize>>)> =
+    std::sync::RwLock::new((std::collections::BTreeSet::new(), None));
+
+fn live_add(resource: usize, start: usize) {
+    if !crate::shadow::stream_bound() {
+        return;
+    }
+    let mut live = LIVE.write().unwrap_or_else(|e| e.into_inner());
+    let (set, starts) = &mut *live;
+    if let Some(old) = starts.get_or_insert_with(HashMap::new).insert(resource, start) {
+        set.remove(&(old, resource));
+    }
+    set.insert((start, resource));
+}
+
+fn live_remove(resource: usize) {
+    if !crate::shadow::stream_bound() {
+        return;
+    }
+    let mut live = LIVE.write().unwrap_or_else(|e| e.into_inner());
+    let (set, starts) = &mut *live;
+    if let Some(start) = starts.as_mut().and_then(|m| m.remove(&resource)) {
+        set.remove(&(start, resource));
+    }
+}
+
+/// Drops textures whose title backing allocation `[at, at + len)` was freed from [`LIVE`].
+pub(crate) fn live_freed(at: usize, len: usize) {
+    if !crate::shadow::stream_bound() || len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let mut live = LIVE.write().unwrap_or_else(|e| e.into_inner());
+    let (set, starts) = &mut *live;
+    let gone: Vec<(usize, usize)> = set.range((at, 0)..(end, 0)).copied().collect();
+    for (start, resource) in gone {
+        set.remove(&(start, resource));
+        if let Some(m) = starts.as_mut() {
+            m.remove(&resource);
+        }
+    }
+}
+
+/// Where the first texture in use whose memory starts above `address` and
+/// below `limit` starts (`crate::shadow::find_stream`).
+pub(crate) fn next_texture_after(address: usize, limit: usize) -> Option<usize> {
+    let live = LIVE.read().unwrap_or_else(|e| e.into_inner());
+    next_after(&live.0, address, limit)
+}
+
+fn next_after(set: &std::collections::BTreeSet<(usize, usize)>, address: usize, limit: usize) -> Option<usize> {
+    set.range((address.saturating_add(1), 0)..).next().map(|&(start, _)| start).filter(|&start| start < limit)
+}
+
 /// The title released a resource.
 pub(crate) fn forget(resource: usize) {
+    live_remove(resource);
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
@@ -3308,6 +3368,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         gpu,
     });
     map.insert(resource as usize, s.clone());
+    live_add(resource as usize, memory as usize);
     Some(s)
 }
 
@@ -4261,5 +4322,21 @@ mod spare_linear_tests {
         let all = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(all.1, 0, "bytes stayed after the trim");
         assert!(all.0.values().all(Vec::is_empty), "buffers stayed after the trim");
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::next_after;
+
+    #[test]
+    fn the_next_texture_above_an_address_ends_its_stream() {
+        let set: std::collections::BTreeSet<(usize, usize)> = [(0x1000, 1), (0x5000, 2), (0x5000, 3), (0x9000, 4)].into();
+        assert_eq!(next_after(&set, 0x2000, 0x10000), Some(0x5000));
+        assert_eq!(next_after(&set, 0x1000, 0x10000), Some(0x5000));
+        assert_eq!(next_after(&set, 0x5000, 0x10000), Some(0x9000));
+        assert_eq!(next_after(&set, 0x5000, 0x9000), None, "not at the limit");
+        assert_eq!(next_after(&set, 0x9000, usize::MAX), None);
+        assert_eq!(next_after(&set, usize::MAX, usize::MAX), None);
     }
 }
