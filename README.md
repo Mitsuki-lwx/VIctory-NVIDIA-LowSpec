@@ -1,5 +1,7 @@
 <p align="center"><img src="docs/darner-logo.png" alt="Darner" width="260"></p>
 
+> **LowSpec Fork (`v0.7.0-lowspec`)**: Tracks [`TrustNo1/Darner`](https://codefloe.com/TrustNo1/Darner) (`main` @ `28ef3ddb`, `GPL-3.0-or-later`), builds `darner.exe` via GitHub Actions MSVC with `LTO=fat` and `RUSTFLAGS="-C target-cpu=x86-64-v3"`, and ships [`Play-LowSpec-8GB.cmd`](Play-LowSpec-8GB.cmd) tuned for 8 GB VRAM / 16 GB RAM laptops (e.g. RTX 4060 Laptop + Series S profile).
+
 # Darner
 
 **Darner is an emulator for Xbox Series X|S games on Windows PCs.** It runs a game's own code

@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Build LowSpec Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Run policy and unit tests
+        run: |
+          cargo run --locked -p xtask -- policy
+          cargo test --locked -p darner
+      - name: Build MSVC release binary
+        env:
+          RUSTFLAGS: "-C target-cpu=x86-64-v3"
+        run: cargo build --release --locked -p darner
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: darner-lowspec-msvc-x64
+          path: |
+            target/release/darner.exe
+            Play-LowSpec-8GB.cmd
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = "v0.7.0-lowspec"
+          if (gh release view $tag 2>$null) {
+            gh release upload $tag target/release/darner.exe Play-LowSpec-8GB.cmd --clobber
+          } else {
+            gh release create $tag target/release/darner.exe Play-LowSpec-8GB.cmd --title "VIctory-NVIDIA-LowSpec v0.7.0 (Darner main + 8GB/16GB Tuning + x86-64-v3)" --notes "Rebased onto TrustNo1/Darner main (28ef3ddb, GPL-3.0-or-later): built-in heap-twin + 256B CBV align + PageBuffers mode 3 (~3 GB less RAM/shared VRAM, +15-18% FPS), 8 GB small-card 512 MB headroom, strict commit/RAM park cap, kept-apart descriptor release, and new F1 Preload Shaders UI. Play-LowSpec-8GB.cmd enables Series S + 8GB/16GB shared-pressure/compact tuning (DARNER_SHARED_PRESSURE=1, DARNER_PARK_COMPACT_WASTE=1, DARNER_TEX_PARK_MAX_MB=3072, DARNER_LIST_VIEWS_FRAME=1, DARNER_DIRECT_DYNAMIC_CBV=1, DARNER_REFRESH_WITHIN=1, DARNER_LDS_ISOLATED_ADD=1, DARNER_WIDE_THREADS=12), built with MSVC LTO=fat and RUSTFLAGS='-C target-cpu=x86-64-v3'. Licensed under GPL-3.0-or-later."
+          }
