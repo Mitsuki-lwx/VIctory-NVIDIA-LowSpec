@@ -1288,7 +1288,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 )
             };
             // SAFETY: an open list and live resources.
-            unsafe { crate::barstat::rb(&list.list, host) };
+            unsafe { list.list.barriers(host) };
         };
         // With `DARNER_NARROW_BARRIERS` (`legacy`), skip read-only buffer
         // transitions and split-barrier begins, and scope write-involving
@@ -1420,7 +1420,7 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
         let state = crate::host::legal_state(texture, state);
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
         // SAFETY: an open list and a live texture.
-        unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+        unsafe { list.list.barriers(&[barrier]) };
     }
     list.flush_activations();
 }
@@ -2126,7 +2126,7 @@ extern "system" fn copy_texture_region(
             // SAFETY: a bitwise copy of the host layout, as `from_location`.
             let to_location: D3D12_TEXTURE_COPY_LOCATION = unsafe { std::ptr::read((&raw const location).cast()) };
             // SAFETY: the open list; barriers on the list's own buffer.
-            let mut barrier = |b: &[_]| unsafe { crate::barstat::rb(&list.list, b) };
+            let mut barrier = |b: &[_]| unsafe { list.list.barriers(b) };
             // SAFETY: as above; the twin is laid out as the destination, and
             // the buffer is the list's until it has run.
             unsafe {
@@ -2389,7 +2389,7 @@ extern "system" fn clear_rtv(
                 crate::alias_rt::whole_init(whole, || list.transition(record.resource, RENDER_TARGET))
             {
                 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-                crate::barstat::rb(&list.list, &[crate::host::transition(
+                list.list.barriers(&[crate::host::transition(
                     texture,
                     State(before as i32),
                     State(RENDER_TARGET as i32),
@@ -2899,7 +2899,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                 // SAFETY: the same layout; no resource named.
                 let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
                 // SAFETY: an open list.
-                unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+                unsafe { list.list.barriers(&[barrier]) };
             }
         }
     }
@@ -4195,13 +4195,14 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        unsafe { list.list.barriers(&[barrier]) };
         return;
     }
     let mut emitted_enhanced = false;
     if (!g.globals.is_empty() || !g.buffers.is_empty())
         && let Some(list7) = list.list7()
     {
+        list.list.flush();
         let g = &mut *g;
         g.groups.clear();
         if !g.globals.is_empty() {
@@ -4231,7 +4232,7 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        unsafe { list.list.barriers(&[barrier]) };
         return;
     }
     if !g.uavs.is_empty() {
@@ -4240,7 +4241,7 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
             std::slice::from_raw_parts(g.uavs.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), g.uavs.len())
         };
         // SAFETY: open list and live resources.
-        unsafe { list.list.ResourceBarrier(host) };
+        unsafe { list.list.barriers(host) };
     }
     crate::host::place::NARROW_STATS[2].fetch_add(1, Relaxed);
 }
@@ -4314,7 +4315,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                 // SAFETY: the same layout; no resource named.
                 let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
                 // SAFETY: an open list.
-                unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+                unsafe { list.list.barriers(&[barrier]) };
             }
         }
     }

@@ -58,6 +58,8 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::{HSTRING, Interface, PCWSTR};
 
+mod name_gate;
+
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Sets the shared list directory and the root for adapter libraries.
@@ -551,12 +553,16 @@ unsafe impl Sync for Library {}
 
 /// Held by a load of the pipeline named `name`: loads of the same name
 /// wait for each other (the host's one exception to the library's thread
-/// safety: such a load may change that pipeline's entry). Names share 64
-/// locks, so two different names seldom wait.
-fn same_name(name: &str) -> MutexGuard<'static, ()> {
-    static LOADING: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
-    let at = name.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(usize::from(b)));
-    LOADING[at % LOADING.len()].lock().unwrap_or_else(|e| e.into_inner())
+/// safety: such a load may change that pipeline's entry). Different names
+/// share only the brief bookkeeping lock, never the driver's load call.
+///
+/// Ported from `lobomfz/VIctory-xmem` (`GPL-3.0`, commit `00aa4d38820e94c2f85d14dcf93ee7e12d9d735f`, PR #335),
+/// via `Androtim/MiniVI` (`e2cbc10b`).
+fn same_name(name: &str) -> name_gate::Guard<'_> {
+    static LOADING: OnceLock<name_gate::NameGate> = OnceLock::new();
+    LOADING
+        .get_or_init(name_gate::NameGate::default)
+        .enter(name)
 }
 
 /// Set while a save serialises the library.

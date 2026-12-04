@@ -21,6 +21,13 @@ jobs:
         run: |
           cargo run --locked -p xtask -- policy
           cargo test --locked -p darner
+          cargo test --locked -p darner-hle --lib runtime::
+          cargo test --locked -p darner-gpu --lib host::rec::
+          cargo test --locked -p darner-gpu --lib listcpu::
+          cargo test --locked -p darner-gpu --lib pipeline::library::name_gate::
+          cargo test --locked -p darner-gpu --lib queue::behind::
+          cargo test --locked -p darner-gpu --lib streamline::
+          cargo test --locked -p darner-gpu --lib host::spare::
       - name: Build MSVC release binary
         env:
           RUSTFLAGS: "-C target-cpu=x86-64-v3"
@@ -37,9 +44,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          $tag = "v0.7.0-lowspec"
+          $tag = "v0.8.0-lowspec"
           if (gh release view $tag 2>$null) {
             gh release upload $tag target/release/darner.exe Play-LowSpec-8GB.cmd --clobber
           } else {
-            gh release create $tag target/release/darner.exe Play-LowSpec-8GB.cmd --title "VIctory-NVIDIA-LowSpec v0.7.0 (Darner main + 8GB/16GB Tuning + x86-64-v3)" --notes "Rebased onto TrustNo1/Darner main (28ef3ddb, GPL-3.0-or-later): built-in heap-twin + 256B CBV align + PageBuffers mode 3 (~3 GB less RAM/shared VRAM, +15-18% FPS), 8 GB small-card 512 MB headroom, strict commit/RAM park cap, kept-apart descriptor release, and new F1 Preload Shaders UI. Play-LowSpec-8GB.cmd enables Series S + 8GB/16GB shared-pressure/compact tuning (DARNER_SHARED_PRESSURE=1, DARNER_PARK_COMPACT_WASTE=1, DARNER_TEX_PARK_MAX_MB=3072, DARNER_LIST_VIEWS_FRAME=1, DARNER_DIRECT_DYNAMIC_CBV=1, DARNER_REFRESH_WITHIN=1, DARNER_LDS_ISOLATED_ADD=1, DARNER_WIDE_THREADS=12), built with MSVC LTO=fat and RUSTFLAGS='-C target-cpu=x86-64-v3'. Licensed under GPL-3.0-or-later."
+            gh release create $tag target/release/darner.exe Play-LowSpec-8GB.cmd --title "VIctory-NVIDIA-LowSpec v0.8.0 (Darner main + CPU/Barrier/Lock-Free Ports + 8GB/16GB Tuning)" --notes "Based on TrustNo1/Darner main (28ef3ddb, GPL-3.0-or-later) with ported CPU/barrier/lock-free optimizations from ReTerryDavis/ReVIctory (ea1c570, b90eeea), lobomfz/VIctory-xmem (00aa4d38), and Androtim/MiniVI (39b3fba2, e2cbc10b, 5bfc066c): EcoQoS opt-out + SetThreadExecutionState + Streamline log dedup, Direct Barrier Coalescing (DARNER_JOIN_BARRIERS), Skip No-Wait GPU Joint Drains, Pipeline NameGate, and thread-local/sharded list lookups (DARNER_PLACED_SEEN, DARNER_VIEWS_SHARDED, DARNER_SHADOW_SHARDED). Play-LowSpec-8GB.cmd preserves 720p Series S + 8GB VRAM stability caps (DARNER_TEXTURE_BUDGET_MB=2500, DARNER_TEXTURE_SOFT_MB=2300, DARNER_CARD_ALL=0, DARNER_CARD_WINDOWS_MB=1024, DARNER_SMALL_CARD_HEADROOM_MB=512) and adds DARNER_ALIAS_DIRECT=1, DARNER_LEVELS_ON_DEMAND=1, DARNER_BVH_NO_HIT=1, and the sharded lookup flags; built with MSVC LTO=fat and RUSTFLAGS='-C target-cpu=x86-64-v3'. Licensed under GPL-3.0-or-later."
           }
