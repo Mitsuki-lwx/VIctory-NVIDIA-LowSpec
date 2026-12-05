@@ -20769,6 +20769,15 @@ impl Host {
         self.video_memory_with_windows_budget().map(|(memory, _)| memory)
     }
 
+    /// Dedicated GPU VRAM in MiB from DXGI (`0` when not known).
+    pub(crate) fn dedicated_vram_mb(&self) -> u64 {
+        self.adapter
+            .as_ref()
+            // SAFETY: a plain DXGI query.
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .map_or(0, |d| (d.DedicatedVideoMemory as u64) >> 20)
+    }
+
     /// The effective budgets and use, plus the local budget Windows reported in the same query.
     fn video_memory_with_windows_budget(&self) -> Option<([u64; 4], u64)> {
         let adapter = self.adapter.as_ref()?;
