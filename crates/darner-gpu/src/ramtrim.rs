@@ -202,6 +202,17 @@ pub(crate) fn soft_wanted(lines: Lines, free: u64, working_set: u64, armed: bool
     }
 }
 
+/// `soft`: whether a new list of ranges is made now. `gone_through`: the
+/// last list has no range left; `took`: something was taken out of it;
+/// `age_ms`: since it was made, `None` before the first list (made at once).
+/// A list is made again when it is `list_ms` old; sooner, `least_ms` after it
+/// was made, only when it is gone through and gave something.
+///
+/// Ported from `tyr0nsur/Darner` PR `#225` (`163880d2` + `e33f0a91`, GPL-3.0-or-later).
+pub(crate) fn list_due(gone_through: bool, took: bool, age_ms: Option<u64>, list_ms: u64, least_ms: u64) -> bool {
+    age_ms.is_none_or(|age| age >= list_ms || (gone_through && took && age >= least_ms))
+}
+
 /// The classes of `soft`, in the order they are taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Class {
@@ -561,8 +572,10 @@ mod soft {
         })
     }
     const SLICE_TIME: std::time::Duration = std::time::Duration::from_millis(2);
-    /// A list is made again after this long, or when it is gone through.
+    /// A list is made again after this long, or when it is gone through,
+    /// gave something and is at least `LIST_LEAST_MS` old ([`list_due`]).
     const LIST_MS: u64 = 60_000;
+    const LIST_LEAST_MS: u64 = 5_000;
     /// Title pages idle this many frames are cold; at most this many 64 KiB
     /// pages of them in one list (4 GiB).
     const TITLE_IDLE: u32 = 3_600;
@@ -592,9 +605,12 @@ mod soft {
     struct State {
         list: Vec<Range>,
         at: usize,
-        made_at: u64,
+        /// When the list was made (`crate::host::coarse_ms`); `None` before the first.
+        made_at: Option<u64>,
         past: std::collections::HashMap<(usize, u8), Past>,
         title_from: usize,
+        /// Bytes taken out of this list's ranges so far.
+        took: u64,
         info: Vec<crate::memcalls::ps::PSAPI_WORKING_SET_EX_INFORMATION>,
     }
 
@@ -602,9 +618,10 @@ mod soft {
         let mut state = State {
             list: Vec::new(),
             at: 0,
-            made_at: 0,
+            made_at: None,
             past: std::collections::HashMap::new(),
             title_from: 0,
+            took: 0,
             info: Vec::with_capacity(1024),
         };
         let mut seen = 0u64;
@@ -640,11 +657,17 @@ mod soft {
     fn slice(state: &mut State, why: Why, quiet_ms: u64, busy: bool) {
         let began = std::time::Instant::now();
         let now = crate::host::coarse_ms();
-        if state.at >= state.list.len() || now.saturating_sub(state.made_at) >= LIST_MS {
+        let gone_through = state.at >= state.list.len();
+        let age = state.made_at.map(|made| now.saturating_sub(made));
+        if list_due(gone_through, state.took > 0, age, LIST_MS, LIST_LEAST_MS) {
             close_round(state);
             make_list(state);
-            state.made_at = now;
+            state.made_at = Some(now);
             // The list's walk is this frame's work.
+            return;
+        }
+        if gone_through {
+            // Nothing left of this list: the next one waits ([`list_due`]).
             return;
         }
         let made = MADE_SEEN.load(Relaxed);
@@ -678,6 +701,7 @@ mod soft {
                 let got = take_range(range.at + range.done, piece, &mut state.info);
                 range.done += piece;
                 range.found += got;
+                state.took += got;
                 taken += got;
                 TAKEN[range.class as usize].fetch_add(got, Relaxed);
             }
@@ -782,6 +806,7 @@ mod soft {
         list.sort_by_key(|r| (r.class as u8, r.at));
         state.list = list;
         state.at = 0;
+        state.took = 0;
     }
 }
 
@@ -875,6 +900,21 @@ mod tests {
         assert_eq!(backoff(400, 400, 16), 16);
         // Cold again: back to none.
         assert_eq!(backoff(0, 400, 16), 0);
+    }
+
+    #[test]
+    fn a_list_gone_through_is_not_made_again_at_once() {
+        assert!(!list_due(true, true, Some(0), 60_000, 5_000));
+        assert!(!list_due(true, true, Some(4_999), 60_000, 5_000));
+        assert!(list_due(true, true, Some(5_000), 60_000, 5_000));
+        assert!(!list_due(true, false, Some(5_000), 60_000, 5_000));
+        assert!(!list_due(true, false, Some(59_999), 60_000, 5_000));
+        assert!(list_due(true, false, Some(60_000), 60_000, 5_000));
+        assert!(!list_due(false, true, Some(5_000), 60_000, 5_000));
+        assert!(!list_due(false, true, Some(59_999), 60_000, 5_000));
+        assert!(list_due(false, true, Some(60_000), 60_000, 5_000));
+        assert!(list_due(true, false, None, 60_000, 5_000));
+        assert!(list_due(false, false, None, 60_000, 5_000));
     }
 
     #[test]

@@ -3,6 +3,10 @@
 //! These mappings are never imported into D3D12;
 //! submission snapshots still carry the bytes the GPU consumes. The caller
 //! validates the destination with the asset-policy guard before using it.
+//!
+//! A new file leaves [`ROOM_LEFT`] free on its drive, or it is not made and
+//! the caller keeps that mirror in private memory. Ported from
+//! `tyr0nsur/Darner` PR `#339` (`3e6e6c27` + `6a9b0df9`, GPL-3.0-or-later).
 
 use std::fs::File;
 use std::io;
@@ -21,11 +25,76 @@ pub(crate) struct MappedStorage {
     _file: File,
 }
 
+/// Free space a new mirror file leaves on its drive, or it is not made
+/// ([`room_for`]).
+const ROOM_LEFT: u64 = 4 << 30;
+
+fn room_left() -> u64 {
+    if cfg!(test) { 0 } else { ROOM_LEFT }
+}
+
+/// `Err` ([`io::ErrorKind::StorageFull`]) when a file of `len` bytes in
+/// `folder` would leave less than `room` free on its drive. A drive whose
+/// free space cannot be read is not refused.
+fn room_for(folder: &Path, len: u64, room: u64) -> io::Result<()> {
+    let Some(free) = free_bytes(folder) else {
+        return Ok(());
+    };
+    if leaves_room(free, len, room) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::StorageFull,
+        format!(
+            "{} MiB free on the drive: a {} MiB mirror file would leave less than {} MiB",
+            free >> 20,
+            len >> 20,
+            room >> 20
+        ),
+    ))
+}
+
+fn leaves_room(free: u64, len: u64, room: u64) -> bool {
+    free.checked_sub(len).is_some_and(|left| left >= room)
+}
+
+/// The bytes free to this process on `folder`'s drive (after any quota).
+fn free_bytes(folder: &Path) -> Option<u64> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide = disk_space_path(folder);
+    let mut free = 0u64;
+    // SAFETY: a NUL-terminated path and one out value of ours; the others may be null.
+    (unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) } != 0).then_some(free)
+}
+
+/// Win32 requires a separator at the end of a UNC directory for the space query.
+fn disk_space_path(folder: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Component, Prefix};
+
+    let mut wide: Vec<u16> = folder.as_os_str().encode_wide().collect();
+    let unc = matches!(
+        folder.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+    );
+    let separator = u16::from(b'\\');
+    if unc && wide.last() != Some(&separator) {
+        wide.push(separator);
+    }
+    wide.push(0);
+    wide
+}
+
 impl MappedStorage {
     pub(crate) fn new(folder: &Path, len: usize) -> io::Result<Self> {
+        Self::leaving(folder, len, room_left())
+    }
+
+    fn leaving(folder: &Path, len: usize, room: u64) -> io::Result<Self> {
         if len == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty file-backed CPU storage"));
         }
+        room_for(folder, len as u64, room)?;
         let file = tempfile::tempfile_in(folder)?;
         file.set_len(len as u64)?;
         // SAFETY: our open, writable file has len zero-initialised bytes.
@@ -86,6 +155,42 @@ mod tests {
         }
         drop(stored);
         assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn free_space_query_terminates_unc_directories() {
+        for (folder, expected) in [
+            (r"\\server\share\cache", r"\\server\share\cache\"),
+            (r"\\server\share\cache\", r"\\server\share\cache\"),
+            (r"\\?\UNC\server\share\cache", r"\\?\UNC\server\share\cache\"),
+            (r"\\?\C:\cache", r"\\?\C:\cache"),
+        ] {
+            let expected: Vec<u16> = expected.encode_utf16().chain([0]).collect();
+            assert_eq!(disk_space_path(Path::new(folder)), expected);
+        }
+    }
+
+    #[test]
+    fn the_room_a_file_leaves_is_counted_without_overflow() {
+        const GIB: u64 = 1 << 30;
+        assert!(leaves_room(5 * GIB, GIB, 4 * GIB));
+        assert!(!leaves_room(5 * GIB - 1, GIB, 4 * GIB));
+        assert!(!leaves_room(GIB, 2 * GIB, 0));
+        assert!(leaves_room(u64::MAX, u64::MAX, 0));
+        assert!(!leaves_room(0, 1, u64::MAX));
+    }
+
+    #[test]
+    fn a_file_that_would_leave_too_little_room_is_refused_before_it_is_made() {
+        let folder = tempfile::tempdir().unwrap();
+        let free = free_bytes(folder.path()).expect("free space of the temp folder's drive");
+        let error = MappedStorage::leaving(folder.path(), 4096, free.saturating_add(1 << 30)).err().expect("refused");
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert!(error.raw_os_error().is_none(), "refused by the room check, not by the drive: {error}");
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
+        let made = MappedStorage::leaving(folder.path(), 4096, 0).unwrap();
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
+        drop(made);
     }
 
     #[test]

@@ -312,11 +312,9 @@ struct Calls {
     optimal: Vec<([u32; 2], u32, Option<[[u32; 2]; 3]>)>,
     /// The mode, sizes and preset the last options named.
     last: Option<(u32, [u32; 2], [u32; 2])>,
-    /// Frame generation: on, the frames for each rendered one last asked of it (0 off), and
-    /// the frame whose simulation began.
+    /// Frame generation: on, the frames for each rendered one last asked of it (0 off).
     framegen_on: bool,
     framegen_times: u32,
-    simulating: Option<u32>,
     /// Whether Reflex low latency is on ([`set_reflex`]).
     reflex_on: bool,
 }
@@ -326,9 +324,14 @@ static CALLS: Mutex<Calls> = Mutex::new(Calls {
     last: None,
     framegen_on: false,
     framegen_times: 0,
-    simulating: None,
     reflex_on: false,
 });
+
+/// Highest title frame id for which each PCL latency marker has been emitted
+/// (ported from `tyr0nsur/Darner` PR `#159` + `c88549fc` + PR `#283` `e9f2e653`, GPL-3.0-or-later).
+static SIM_STARTED_FRAME: AtomicU32 = AtomicU32::new(0);
+static SIM_ENDED_FRAME: AtomicU32 = AtomicU32::new(0);
+static RENDER_SUBMIT_FRAME: AtomicU32 = AtomicU32::new(0);
 
 fn calls() -> std::sync::MutexGuard<'static, Calls> {
     CALLS.lock().unwrap_or_else(|e| e.into_inner())
@@ -469,7 +472,15 @@ pub fn init(asked: &Asked) -> Available {
             "FSR 3 frame generation stays off: it needs DLSS for the upscaling, which is off, or this card or these files do not give; without it the title stops at the start"
         );
     }
-    let fsr_framegen = asked.fsr_framegen && available.dlss && fsr::init(&asked.fidelityfx_dir);
+    let fsr_requested = asked.fsr_framegen && available.dlss;
+    // AUTO can wait until swap-chain creation to load its FSR 3 fallback
+    // when Streamline reports that DLSS Frame Generation is supported.
+    // Ported from `tyr0nsur/Darner` PR `#168` (`9a3a0f36`, GPL-3.0-or-later).
+    let defer_fsr = fsr_requested && available.framegen && !fsr::ml_requested();
+    if defer_fsr {
+        fsr::defer(&asked.fidelityfx_dir);
+    }
+    let fsr_framegen = fsr_requested && !defer_fsr && fsr::init(&asked.fidelityfx_dir);
     let _ = FACTS.set(Facts {
         adapter: default_adapter().map(|a| a.0).unwrap_or_default(),
         no_dlss,
@@ -675,7 +686,7 @@ fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
             Some(NoDlss::Other(_)) => "DLSS UPSCALING DID NOT START (SEE THE LOG)",
             _ => "DLSS UPSCALING IS OFF: TURN IT ON IN F1 > DLSS",
         }.into());
-    } else if f.fsr_asked && !f.fsr_loaded {
+    } else if f.fsr_asked && !f.fsr_loaded && !fsr::may_load() {
         lines.push("FRAME GEN OFF: AMD FSR 3 FILES NOT FOUND".into());
         lines.push("(AMD FIDELITYFX DLLS, DARNER_FIDELITYFX_DIR)".into());
     } else if no_dlss_fg {
@@ -1415,6 +1426,84 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     }
     let _ = FUNCTIONS.set(functions);
     queue
+}
+
+fn pcl_active() -> bool {
+    FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire)
+}
+
+fn advance_frame(slot: &AtomicU32, frame: u32) -> bool {
+    if frame == 0 {
+        return false;
+    }
+    let mut cur = slot.load(Acquire);
+    while frame > cur {
+        match slot.compare_exchange_weak(cur, frame, std::sync::atomic::Ordering::AcqRel, Acquire) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+    false
+}
+
+/// Called on the title thread at the start of simulation for `frame`: emits
+/// `SIMULATION_START` so PCL/Reflex measures true simulation work rather than
+/// firing all four markers back-to-back inside `present_begins`.
+pub(crate) fn simulation_begin(frame: u32) {
+    let frame = frame.max(1);
+    if !pcl_active() || !advance_frame(&SIM_STARTED_FRAME, frame) {
+        return;
+    }
+    let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
+    let Some(marker) = functions.pcl_set_marker else { return };
+    let Some(token) = frame_token(sl, frame) else { return };
+    let began = std::time::Instant::now();
+    // SAFETY: `slPCLSetMarker` is thread-safe per sl_pcl.h for a live frame token.
+    unsafe { marker(abi::SIMULATION_START, token) };
+    spent(T_MARKERS, began);
+}
+
+/// Called on the title thread at `queue::present` for `frame`: emits
+/// `SIMULATION_END` (with a fallback `SIMULATION_START` if `frame::wait` did not run).
+pub(crate) fn simulation_end(frame: u32) {
+    let frame = frame.max(1);
+    if !pcl_active() {
+        return;
+    }
+    let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
+    let Some(marker) = functions.pcl_set_marker else { return };
+    let Some(token) = frame_token(sl, frame) else { return };
+    let began = std::time::Instant::now();
+    if advance_frame(&SIM_STARTED_FRAME, frame) {
+        // SAFETY: `slPCLSetMarker` is thread-safe per sl_pcl.h for a live frame token.
+        unsafe { marker(abi::SIMULATION_START, token) };
+    }
+    if advance_frame(&SIM_ENDED_FRAME, frame) {
+        // SAFETY: as above.
+        unsafe { marker(abi::SIMULATION_END, token) };
+    }
+    spent(T_MARKERS, began);
+}
+
+/// Called right before the first host `ExecuteCommandLists` of a frame to
+/// mark the start of GPU command-list submission (`RENDER_SUBMIT_START`).
+/// `frame`: the title's frame the lists were submitted in (`queue::presented() + 1`
+/// on the title's thread), so `queue::behind` carries the true frame id.
+pub(crate) fn render_submit_begin(frame: u64) {
+    if !pcl_active() {
+        return;
+    }
+    let frame = (frame as u32).max(1);
+    if !advance_frame(&RENDER_SUBMIT_FRAME, frame) {
+        return;
+    }
+    let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
+    let Some(marker) = functions.pcl_set_marker else { return };
+    let Some(token) = frame_token(sl, frame) else { return };
+    let began = std::time::Instant::now();
+    // SAFETY: `slPCLSetMarker` is thread-safe per sl_pcl.h for a live frame token.
+    unsafe { marker(abi::RENDER_SUBMIT_START, token) };
+    spent(T_MARKERS, began);
 }
 
 /// Reflex low latency on (frame generation needs it) or off.
@@ -2839,7 +2928,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         return None;
     };
     let began = std::time::Instant::now();
-    let frame = frame as u32;
+    let frame = (frame as u32).max(1);
     let Some(token) = frame_token(sl, frame) else {
         once!(warn, frame, "DLSS Frame Generation: present_begins: no frame token");
         return None;
@@ -2850,14 +2939,17 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         unsafe { marker(m, token) };
         spent(T_MARKERS, began);
     };
-    let mut calls = calls();
-    if calls.simulating != Some(frame) {
+    if advance_frame(&SIM_STARTED_FRAME, frame) {
         mark(abi::SIMULATION_START);
     }
-    calls.simulating = None;
-    mark(abi::SIMULATION_END);
-    mark(abi::RENDER_SUBMIT_START);
+    if advance_frame(&SIM_ENDED_FRAME, frame) {
+        mark(abi::SIMULATION_END);
+    }
+    if advance_frame(&RENDER_SUBMIT_FRAME, frame) {
+        mark(abi::RENDER_SUBMIT_START);
+    }
     mark(abi::RENDER_SUBMIT_END);
+    let mut calls = calls();
     let fresh = {
         let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
         latest
@@ -3198,18 +3290,13 @@ pub(crate) fn framegen_reading() -> FramegenReading {
 pub(crate) fn present_ends(presenting: Option<Presenting>) {
     let Some(Presenting { token, frame, snapshot }) = presenting else { return };
     snapshot_presented(snapshot.as_deref());
-    let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
+    let Some(functions) = FUNCTIONS.get() else { return };
     let (Some(marker), Some(get_state)) = (functions.pcl_set_marker, functions.dlssg_get_state) else { return };
     let began = std::time::Instant::now();
     // SAFETY: a marker for this frame's token.
     unsafe { marker(abi::PRESENT_END, token) };
-    let mut calls = calls();
-    if let Some(next) = frame_token(sl, frame.wrapping_add(1)) {
-        // SAFETY: as above, for the next frame.
-        unsafe { marker(abi::SIMULATION_START, next) };
-        calls.simulating = Some(frame.wrapping_add(1));
-    }
     spent(T_MARKERS, began);
+    let mut calls = calls();
     if calls.framegen_on {
         let mut state = abi::DlssgState::default();
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -4267,5 +4354,16 @@ mod framegen_tests {
         assert_eq!(capped.record("[3] second"), Some(1));
         assert_eq!(capped.record("[4] overflow"), Some(1));
         assert_eq!(capped.record("[5] overflow"), Some(1));
+    }
+
+    #[test]
+    fn pcl_advance_frame_is_strictly_monotonic_and_skips_zero() {
+        let slot = AtomicU32::new(0);
+        assert!(!advance_frame(&slot, 0));
+        assert!(advance_frame(&slot, 1));
+        assert!(!advance_frame(&slot, 1));
+        assert!(advance_frame(&slot, 3));
+        assert!(!advance_frame(&slot, 2));
+        assert_eq!(slot.load(Acquire), 3);
     }
 }

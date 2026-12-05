@@ -28,6 +28,10 @@ jobs:
           cargo test --locked -p darner-gpu --lib descriptor::
           cargo test --locked -p darner-gpu --lib ambient::
           cargo test --locked -p darner-gpu --lib memory::
+          cargo test --locked -p darner-gpu --lib ramtrim::
+          cargo test --locked -p darner-gpu --lib fileback::
+          cargo test --locked -p darner-gpu --lib texback::tests::the_footprint_cache_tells_apart_textures_that_differ_in_dimension
+          cargo test --locked -p darner-gpu --lib shadow::landing_tests::
           cargo test --locked -p darner-gpu --lib host::rec::
           cargo test --locked -p darner-gpu --lib listcpu::
           cargo test --locked -p darner-gpu --lib pipeline::library::name_gate::
@@ -50,9 +54,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          $tag = "v0.9.0-lowspec"
+          $tag = "v0.10.0-lowspec"
           if (gh release view $tag 2>$null) {
             gh release upload $tag target/release/darner.exe Play-LowSpec-8GB.cmd --clobber
           } else {
-            gh release create $tag target/release/darner.exe Play-LowSpec-8GB.cmd --title "VIctory-NVIDIA-LowSpec v0.9.0 (Darner main + Audio/XMem/ViewShapes/VRAM Ports + 8GB Streaming Fix)" --notes "Based on TrustNo1/Darner main (28ef3ddb, GPL-3.0-or-later) with v0.8.0 + v0.9.0 ports from TrustNo1/Darner PR #163/#94 (bc1e3fd8, ad070f07), readmet3xt-lab/foxhound (#504), ReTerryDavis/ReVIctory (#3, #26, #37, 6261a707, ea1c570, b90eeea), monte-alt/vesper (VSP-19), lobomfz/VIctory-xmem (00aa4d38), and Androtim/MiniVI (39b3fba2, e2cbc10b, 5bfc066c, 16241b7a, 7fa2a818, 1193611f): cross-watch-page descriptor mirroring, DARNER_AMBIENT_ALPHA indoor dust/particle bound, VRAM-scaled RT page budgets (1 GiB / 256 spare on 8 GB cards), bounded ViewShapes (262,144) + sliced idle-view eviction, 64 MiB xmem physical-page sections (DARNER_SECTION_MB=64), and background worker offload for APU Opus decoding and DSP convolution. Play-LowSpec-8GB.cmd removes DARNER_ALIAS_DIRECT and DARNER_LEVELS_ON_DEMAND (recovering ~676 MB VRAM) and tunes DARNER_TEXTURE_BUDGET_MB=3800 + DARNER_TEXTURE_SOFT_MB=2100 + DARNER_TEXTURE_KEEP_FREE_MB=768 + DARNER_SLOT_EVICT_PERCENT=88/80 to eliminate first-upload texture starvation on 8 GB GPUs. Built with MSVC LTO=fat and RUSTFLAGS='-C target-cpu=x86-64-v3'. Licensed under GPL-3.0-or-later."
+            gh release create $tag target/release/darner.exe Play-LowSpec-8GB.cmd --title "VIctory-NVIDIA-LowSpec v0.10.0 (Darner Reflex PCL + Soft RAM Trim + Alias Texture + Range-Locked Readback + 8GB Pacing)" --notes "Based on TrustNo1/Darner main (28ef3ddb, GPL-3.0-or-later) with all v0.8.0 + v0.9.0 optimizations plus 7 new upstream Darner Dec 4-5 ports (GPL-3.0-or-later): true NVIDIA Reflex PCL pipeline markers with title frame-id sync across async submit (PR #159 + c88549fc + PR #283 e9f2e653), deferred FSR 3 SDK loading when DLSS FG is available (PR #168 9a3a0f36), soft RAM trim VirtualQuery walk stutter fix (PR #225 163880d2 + e33f0a91), per-range lock on texture read-back landing and 3D-vs-2D-array footprint cache fix (25acf1b7 + PR #426 fc51e593), DirectStorage alias-view placed texture invalidation (PR #433 08391893), mirrorless shadow copy fast path (PR #214 b951dc7b), and 4 GiB disk free-space margin for CPU mirror files (PR #339 3e6e6c27 + 6a9b0df9). Play-LowSpec-8GB.cmd keeps DARNER_AUDIO_OFFLOAD enabled and tunes DARNER_TEXTURE_ROOM_PERCENT=82 + DARNER_SLOT_EVICT_PERCENT=80/72 + DARNER_TEXTURE_SOFT_MB=1850 + DARNER_TEXTURE_KEEP_FREE_MB=256 to eliminate 8 GB VRAM over-budget hitches and keep DLSS FG 2X locked. Built with MSVC LTO=fat and RUSTFLAGS='-C target-cpu=x86-64-v3'. Licensed under GPL-3.0-or-later."
           }

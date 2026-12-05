@@ -5203,6 +5203,12 @@ pub fn writing(at: usize, len: usize) {
     if epochs_on() {
         record_write_epoch(at, len);
     }
+    open_for_kernel_write(at, len);
+    // A placed texture there changes with no descriptor written.
+    crate::descriptor::host::remapped(at, len);
+}
+
+fn open_for_kernel_write(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -5215,8 +5221,6 @@ pub fn writing(at: usize, len: usize) {
         }
         let _ = opened;
     }
-    // A placed texture there changes with no descriptor written.
-    crate::descriptor::host::remapped(at, len);
 }
 
 /// DirectStorage has finished writing bytes into `[at, at + len)` (either
@@ -5227,6 +5231,9 @@ pub fn writing(at: usize, len: usize) {
 /// [`PUBLISHED`] keeps existing guards (both host `PAGE_READONLY` and
 /// `SoftViews`) intact so the next refresh reports only the written blocks
 /// without tearing down and re-arming protections.
+///
+/// Alias-view placed texture invalidation ported from `tyr0nsur/Darner`
+/// PR `#433` (`08391893`, GPL-3.0-or-later).
 pub fn stream_written(at: usize, len: usize, all_views: bool) {
     if len == 0 {
         return;
@@ -5234,24 +5241,43 @@ pub fn stream_written(at: usize, len: usize, all_views: bool) {
     if epochs_on() {
         record_write_epoch(at, len);
     }
-    if !light() {
-        writing(at, len);
-        return;
+    let light = light();
+    if !light {
+        open_for_kernel_write(at, len);
     }
-    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    for block in first..last {
-        BESIDE.set(block);
-        PUBLISHED.clear(block);
-        if !all_views {
-            for other in crate::inplace::pages_of(block * BLOCK) {
-                let b = other / BLOCK;
-                BESIDE.set(b);
-                PUBLISHED.clear(b);
+    let end = at.saturating_add(len);
+    let mut aliases = Vec::new();
+    if light || !all_views {
+        for block in at / BLOCK..end.div_ceil(BLOCK) {
+            if light {
+                BESIDE.set(block);
+                PUBLISHED.clear(block);
+            }
+            // Physical destinations already report each view separately.
+            if all_views {
+                continue;
+            }
+            let page = block * BLOCK;
+            let offset = at.saturating_sub(page);
+            let bytes = (end - page).min(BLOCK) - offset;
+            for other in crate::inplace::pages_of(page) {
+                if other != page {
+                    if light {
+                        BESIDE.set(other / BLOCK);
+                        PUBLISHED.clear(other / BLOCK);
+                    }
+                    // A placed SRV can name this view of the written bytes. Do not
+                    // invalidate an unrelated texture sharing the rest of its page.
+                    aliases.push((other + offset, bytes));
+                }
             }
         }
     }
-    // A placed texture there changes with no descriptor written.
-    crate::descriptor::host::remapped(at, len);
+    if aliases.is_empty() {
+        crate::descriptor::host::remapped(at, len);
+    } else {
+        crate::descriptor::host::remapped_ranges(std::iter::once((at, len)).chain(aliases));
+    }
 }
 
 /// The kernel writes title memory `[at, at + len)` until what this returns

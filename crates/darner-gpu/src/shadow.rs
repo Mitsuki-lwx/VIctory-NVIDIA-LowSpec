@@ -7318,6 +7318,53 @@ mod landing_tests {
         copy.take(title, title + PAGES * PAGE, true);
         assert_eq!(copy.take_dirty(), []);
     }
+
+    #[test]
+    fn a_copy_without_its_mirror_is_not_compared_block_by_block() {
+        use std::sync::atomic::Ordering;
+        const PAGES: usize = 4;
+        let room = vec![7u8; (PAGES + 1) * KERNEL_PAGE];
+        let title = (room.as_ptr() as usize).next_multiple_of(KERNEL_PAGE);
+        let mut side = vec![7u8; PAGES * KERNEL_PAGE];
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), side.len() as u64, true);
+        copy.card.as_ref().unwrap().nomirror.off.store(true, Ordering::Release);
+        assert!(copy.mirrorless());
+        // SAFETY: in `room`.
+        unsafe { ((title + KERNEL_PAGE + 100) as *mut u8).write_volatile(9) };
+        copy.take(title, title + PAGES * KERNEL_PAGE, true);
+        let mut dirty = copy.take_dirty();
+        dirty.sort_unstable();
+        assert_eq!(super::joined(dirty), [(0, PAGES * KERNEL_PAGE)], "every page written goes up");
+        assert_eq!(side[KERNEL_PAGE + 100], 7, "the mirror let go is not written");
+        copy.take_landed(title, title + KERNEL_PAGE);
+        assert_eq!(copy.take_dirty(), [(0, KERNEL_PAGE)]);
+        copy.card.as_ref().unwrap().nomirror.off.store(false, Ordering::Release);
+        drop(room);
+    }
+
+    #[test]
+    fn a_copy_without_its_mirror_is_not_compared_when_only_changes_go_up() {
+        use std::sync::atomic::Ordering;
+        const PAGES: usize = 4;
+        let room = vec![7u8; (PAGES + 1) * KERNEL_PAGE];
+        let title = (room.as_ptr() as usize).next_multiple_of(KERNEL_PAGE);
+        let mut side = vec![7u8; PAGES * KERNEL_PAGE];
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), side.len() as u64, true);
+        copy.card.as_ref().unwrap().nomirror.off.store(true, Ordering::Release);
+        copy.changes_only.store(true, Ordering::Relaxed);
+        // SAFETY: in `room`.
+        unsafe { ((title + KERNEL_PAGE + 100) as *mut u8).write_volatile(9) };
+        copy.take(title, title + PAGES * KERNEL_PAGE, true);
+        let mut dirty = copy.take_dirty();
+        dirty.sort_unstable();
+        assert_eq!(super::joined(dirty), [(0, PAGES * KERNEL_PAGE)], "every page written goes up");
+        assert_eq!(side[KERNEL_PAGE + 100], 7, "the mirror let go is not written");
+        copy.take_quiet(title, title + KERNEL_PAGE);
+        assert_eq!(copy.take_dirty(), [(0, KERNEL_PAGE)]);
+        copy.changes_only.store(false, Ordering::Relaxed);
+        copy.card.as_ref().unwrap().nomirror.off.store(false, Ordering::Release);
+        drop(room);
+    }
 }
 
 #[cfg(test)]
@@ -10095,9 +10142,15 @@ impl Shadow {
     /// is written since: where it may be only the landing that wrote it, the
     /// 4 KiB that title memory and the CPU's side have alike are left as they
     /// are, and nothing of them is sent ([`land_echo`]).
+    /// A copy that keeps no mirror ([`Shadow::mirrorless`]) has nothing to
+    /// compare with: [`Shadow::copy`] notes the range to go up.
+    /// Ported from `tyr0nsur/Darner` PR `#214` (`b951dc7b`, GPL-3.0-or-later).
     fn take_landed(&self, from: usize, to: usize) -> usize {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        if self.mirrorless() {
+            return self.copy(from, to);
         }
         let start = self.start as usize;
         let first = start / KERNEL_PAGE;
@@ -10182,7 +10235,8 @@ impl Shadow {
         crate::backing::refreshed(from, to.saturating_sub(from));
         // `DARNER_PAGE_BUFFERS=3`: a window written straight into its tiles has no mirror to
         // compare with: [`Shadow::copy`] writes the tiles.
-        if self.direct_paged().is_some() {
+        // A copy that keeps no mirror (`DARNER_NO_MIRROR`) has nothing to compare with either.
+        if self.direct_paged().is_some() || self.mirrorless() {
             return self.copy(from, to);
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
@@ -10214,7 +10268,7 @@ impl Shadow {
     /// the CPU's side go up, so what shaders left beside them on the card
     /// stays.
     fn take_quiet(&self, from: usize, to: usize) -> usize {
-        if self.card.is_none() || self.direct_paged().is_some() {
+        if self.card.is_none() || self.direct_paged().is_some() || self.mirrorless() {
             return self.copy(from, to);
         }
         let [looked, _, sent, _] = self.take_into(from, to, false);

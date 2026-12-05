@@ -313,7 +313,10 @@ pub(crate) extern "system" fn wait(
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         pace::begun();
         #[cfg(windows)]
-        crate::chain::origin(crate::queue::presented());
+        {
+            crate::chain::origin(crate::queue::presented());
+            crate::streamline::simulation_begin(crate::queue::presented().wrapping_add(1) as u32);
+        }
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };
